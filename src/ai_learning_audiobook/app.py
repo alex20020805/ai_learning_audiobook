@@ -13,6 +13,7 @@ from starlette.responses import Response
 
 from ai_learning_audiobook.generation_service import (
     GenerationRejected,
+    cancel_generation_job,
     generate_episode,
     list_retained_episodes,
     queue_view,
@@ -21,6 +22,8 @@ from ai_learning_audiobook.generation_service import (
     read_retained_episode,
     resolve_generation_warning,
     retained_audio_path,
+    retry_generation_job,
+    supersede_generation_job,
 )
 from ai_learning_audiobook.import_service import (
     SourceRejected,
@@ -59,6 +62,7 @@ class EpisodeGenerationRequest(BaseModel):
 
     plan_id: str
     session_number: int
+    pause_after_stage: str | None = None
 
 
 class WarningDecisionRequest(BaseModel):
@@ -68,6 +72,18 @@ class WarningDecisionRequest(BaseModel):
 
     action: str
     correction_text: str = ""
+
+
+class GenerationJobActionRequest(BaseModel):
+    """Strict HTTP input for cancellation, retry, or supersession of one job."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    action: str
+    workspace_id: str | None = None
+    plan_id: str | None = None
+    session_number: int | None = None
+    pause_after_stage: str | None = None
 
 
 def create_app(data_root: Path) -> FastAPI:
@@ -380,6 +396,7 @@ def create_app(data_root: Path) -> FastAPI:
                 workspace_id,
                 plan_id=generation_request.plan_id,
                 session_number=generation_request.session_number,
+                pause_after_stage=generation_request.pause_after_stage,
             )
         except GenerationRejected as error:
             current_run().record("validation_completed", outcome="rejected", error_code=error.code)
@@ -395,8 +412,9 @@ def create_app(data_root: Path) -> FastAPI:
                 },
             )
         paused = outcome.get("episode") is None
+        review_paused = outcome.get("review") is not None
         return JSONResponse(
-            status_code=409 if paused else 201,
+            status_code=409 if review_paused else (202 if paused else 201),
             content={"run_id": current_run().run_id, **outcome},
         )
 
@@ -430,6 +448,74 @@ def create_app(data_root: Path) -> FastAPI:
                 },
             )
         return JSONResponse(content={"run_id": current_run().run_id, **outcome})
+
+    @app.post("/api/generation-jobs/{job_id}/actions")
+    @traced
+    async def act_on_generation_job(
+        job_id: str, action_request: GenerationJobActionRequest
+    ) -> JSONResponse:
+        """Cancel, retry, or supersede one exact durable Generation Job.
+
+        Inputs:
+            job_id: Exact Generation Job UUID selected from the durable queue.
+            action_request: Strict action, optional replacement inputs, and optional pause gate.
+        Functionality:
+            Delegates state-safe cancellation, exact-pin retry, or terminal-first supersession
+            and returns the resulting bounded job, checkpoint, Episode, and queue evidence.
+        Outputs:
+            HTTP 200 for cancellation, 201 for ready replacement, 202 for checkpoint pause,
+            or a stable domain rejection.
+        Failures:
+            Converts GenerationRejected into its declared response and propagates unexpected
+            persistence, hashing, copy, or trace failures.
+        """
+        try:
+            if action_request.action == "cancel":
+                outcome = cancel_generation_job(data_root, job_id)
+            elif action_request.action == "retry":
+                outcome = retry_generation_job(
+                    data_root,
+                    job_id,
+                    workspace_id=action_request.workspace_id,
+                    plan_id=action_request.plan_id,
+                    session_number=action_request.session_number,
+                    pause_after_stage=action_request.pause_after_stage,
+                )
+            elif action_request.action == "supersede":
+                outcome = supersede_generation_job(
+                    data_root,
+                    job_id,
+                    workspace_id=action_request.workspace_id,
+                    plan_id=action_request.plan_id,
+                    session_number=action_request.session_number,
+                    pause_after_stage=action_request.pause_after_stage,
+                )
+            else:
+                raise GenerationRejected(
+                    "invalid_job_action", "Select cancel, retry, or supersede."
+                )
+        except GenerationRejected as error:
+            current_run().record("validation_completed", outcome="rejected", error_code=error.code)
+            return JSONResponse(
+                status_code=error.status_code,
+                content={
+                    "run_id": current_run().run_id,
+                    "error": {
+                        "code": error.code,
+                        "message": error.message,
+                        "details": error.details,
+                    },
+                },
+            )
+        status_code = (
+            200
+            if action_request.action == "cancel"
+            else (201 if outcome.get("episode") is not None else 202)
+        )
+        return JSONResponse(
+            status_code=status_code,
+            content={"run_id": current_run().run_id, **outcome},
+        )
 
     @app.post("/api/generation-jobs/{job_id}/warnings/{warning_id}/decisions")
     @traced

@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import math
+import shutil
 import struct
 import wave
 from copy import deepcopy
@@ -43,6 +44,14 @@ JOB_LIFECYCLE = (
     "ready",
 )
 REVIEW_JOB_STATUSES = {"awaiting_extraction_review", "blocked_extraction"}
+RECOVERABLE_STAGE_STATUSES = {
+    "queued",
+    "extracting",
+    "scripting",
+    "synthesizing",
+    "assembling",
+    "validating",
+}
 
 
 class GenerationRejected(Exception):
@@ -613,6 +622,166 @@ def persist_binary_artifact(path: Path, content: bytes, *, media_type: str) -> d
     digest = hashlib.sha256(content).hexdigest()
     record_artifact(path, media_type=media_type, sha256=digest)
     return {"path": str(path), "media_type": media_type, "sha256": digest}
+
+
+@traced
+def persist_stage_checkpoint(
+    data_root: Path,
+    job: dict[str, Any],
+    job_path: Path,
+    stage: str,
+) -> dict[str, Any]:
+    """Retain one content-addressed durable boundary for a Generation Job stage.
+
+    Inputs:
+        data_root: Application data root used for portable artifact references.
+        job: Mutable Generation Job whose completed atomic outputs are being checkpointed.
+        job_path: Durable path to that job's primary JSON record.
+        stage: Completed lifecycle stage represented by the checkpoint.
+    Functionality:
+        Captures immutable compatibility pins, upstream checkpoint identity, and bounded output
+        artifact hashes after the current atomic write has completed; then persists the record
+        by its own stable content hash and links it from the job.
+    Outputs:
+        Complete checkpoint mapping including its stable checkpoint identity.
+    Failures:
+        Raises GenerationRejected for an unsupported stage and propagates persistence failures.
+    """
+    if stage not in RECOVERABLE_STAGE_STATUSES | {"ready"}:
+        raise GenerationRejected("invalid_checkpoint_stage", f"Cannot checkpoint stage {stage}.")
+    prior = cast(list[dict[str, Any]], job.setdefault("checkpoints", []))
+    artifacts = {
+        name: {
+            "sha256": evidence.get("sha256"),
+            "media_type": evidence.get("media_type"),
+            "artifact_ref": evidence.get("artifact_ref"),
+        }
+        for name, evidence in cast(dict[str, dict[str, Any]], job.get("artifacts", {})).items()
+    }
+    identity = {
+        "stage": stage,
+        "compatibility_sha256": job["pins"]["compatibility_sha256"],
+        "upstream_checkpoint_id": prior[-1]["checkpoint_id"] if prior else None,
+        "artifact_hashes": {name: value["sha256"] for name, value in artifacts.items()},
+    }
+    checkpoint_id = stable_json_hash(identity)
+    checkpoint = {
+        "schema_version": GENERATION_SCHEMA_VERSION,
+        "checkpoint_id": checkpoint_id,
+        **identity,
+        "job_id": job["job_id"],
+        "created_at": utc_now(),
+        "artifacts": artifacts,
+    }
+    checkpoint_path = job_path.parent / "checkpoints" / f"{checkpoint_id}.json"
+    evidence = persist_json_artifact(
+        checkpoint_path,
+        checkpoint,
+        media_type="application/vnd.ai-learning.generation-checkpoint+json",
+    )
+    prior.append(
+        {
+            "stage": stage,
+            "checkpoint_id": checkpoint_id,
+            "sha256": evidence["sha256"],
+            "artifact_ref": relative_artifact_ref(data_root, checkpoint_path),
+        }
+    )
+    persist_json_artifact(
+        job_path, job, media_type="application/vnd.ai-learning.generation-job+json"
+    )
+    current_run().record(
+        "generation_checkpoint_committed",
+        job_id=job["job_id"],
+        stage=stage,
+        checkpoint_id=checkpoint_id,
+        compatibility_sha256=job["pins"]["compatibility_sha256"],
+        artifact_hashes=identity["artifact_hashes"],
+    )
+    return checkpoint
+
+
+@traced
+def paused_generation_outcome(
+    queue: dict[str, Any], job: dict[str, Any], *, checkpoint: dict[str, Any]
+) -> dict[str, Any]:
+    """Build the public response for a deliberately checkpoint-paused job.
+
+    Inputs:
+        queue: Current durable FIFO mapping.
+        job: Generation Job paused after an atomic stage boundary.
+        checkpoint: Exact durable checkpoint committed before returning control.
+    Functionality:
+        Produces a bounded response that distinguishes an incomplete job from a published
+        Episode and exposes the safe point available for cancellation or later recovery.
+    Outputs:
+        Mapping containing no Episode plus job, checkpoint, and queue evidence.
+    Failures:
+        Does not raise for schema-compatible mappings.
+    """
+    return {"episode": None, "job": job, "checkpoint": checkpoint, "queue": queue_view(queue)}
+
+
+@traced
+def record_terminal_job_state(
+    data_root: Path,
+    queue: dict[str, Any],
+    job: dict[str, Any],
+    job_path: Path,
+    status: str,
+    *,
+    reason: str,
+    error: dict[str, Any] | None = None,
+) -> None:
+    """End interrupted work while retaining its complete causal and artifact disposition.
+
+    Inputs:
+        data_root: Application data root.
+        queue: Mutable shared FIFO mapping.
+        job: Mutable Generation Job mapping.
+        job_path: Durable job record path.
+        status: Terminal interruption state: failed, cancelled, stale, or superseded.
+        reason: Human-readable explanation for the terminal decision.
+        error: Optional bounded machine-readable failure evidence.
+    Functionality:
+        Marks every produced artifact retained-but-unpublished, records zero or known cost,
+        preserves checkpoints and causal transitions, and persists queue/job state together.
+    Outputs:
+        None; updates and persists the supplied job and queue.
+    Failures:
+        Raises GenerationRejected for an unsupported terminal status and propagates writes.
+    """
+    if status not in {"failed", "cancelled", "stale", "superseded"}:
+        raise GenerationRejected("invalid_terminal_status", f"Cannot terminalize as {status}.")
+    job["artifact_dispositions"] = {
+        name: "retained_not_published" for name in cast(dict[str, Any], job.get("artifacts", {}))
+    }
+    cost_path = job_path.with_name("cost.json")
+    job["cost"] = (
+        cast(dict[str, Any], json.loads(cost_path.read_text(encoding="utf-8")))
+        if cost_path.is_file()
+        else {"currency": "USD", "total_usd": 0.0, "items": []}
+    )
+    job["terminal"] = {
+        "status": status,
+        "reason": reason,
+        "at": utc_now(),
+        "run_id": current_run().run_id,
+        "error": error,
+    }
+    if error is not None:
+        cast(list[dict[str, Any]], job.setdefault("errors", [])).append(error)
+    interrupt_job(data_root, queue, job, job_path, status, reason=reason)
+    current_run().record(
+        "generation_terminal_state",
+        job_id=job["job_id"],
+        status=status,
+        reason=reason,
+        checkpoint_ids=[item["checkpoint_id"] for item in job.get("checkpoints", [])],
+        artifact_dispositions=job["artifact_dispositions"],
+        cost=job["cost"],
+        error=error,
+    )
 
 
 @traced
@@ -1395,6 +1564,8 @@ def generate_episode(
     plan_id: str,
     session_number: int,
     review_parent_job_id: str | None = None,
+    pause_after_stage: str | None = None,
+    recovery_parent_job_id: str | None = None,
 ) -> dict[str, Any]:
     """Run one complete deterministic Episode Generation Job to retained readiness.
 
@@ -1404,16 +1575,25 @@ def generate_episode(
         plan_id: Confirmed immutable Learning Plan identity.
         session_number: One-based Listening Session selected for generation.
         review_parent_job_id: Optional paused job that led to this compatible continuation.
+        pause_after_stage: Optional durable stage boundary used for operator-controlled runs.
+        recovery_parent_job_id: Optional cancelled, stale, failed, or superseded parent job.
     Functionality:
         Creates an independent pinned job, claims the single FIFO active slot, produces and
         traces verbatim script/audio/evidence artifacts, validates all publication gates, and
-        atomically promotes only a complete Episode to ready.
+        atomically promotes only a complete Episode to ready. When an explicit pause boundary
+        is supplied, returns only after that stage checkpoint is safely committed.
     Outputs:
         Bounded Episode, job, and queue summary mappings for the HTTP adapter.
     Failures:
         Raises GenerationRejected for unsafe inputs, a busy queue, source gaps, or failed
-        validation; propagates storage errors without publishing a partial Episode.
+        validation or pause stage; propagates storage errors without publishing a partial Episode.
     """
+    if pause_after_stage is not None and pause_after_stage not in RECOVERABLE_STAGE_STATUSES:
+        raise GenerationRejected(
+            "invalid_pause_stage",
+            "Pause stage must name one durable generation stage.",
+            details={"allowed": sorted(RECOVERABLE_STAGE_STATUSES)},
+        )
     source_index, plan, session = load_generation_inputs(
         data_root, workspace_id, plan_id, session_number
     )
@@ -1422,7 +1602,7 @@ def generate_episode(
     active_entries = [
         entry
         for entry in cast(list[dict[str, Any]], queue["entries"])
-        if entry.get("status") in ACTIVE_JOB_STATUSES
+        if entry.get("status") in ACTIVE_JOB_STATUSES | {"queued"}
     ]
     if active_entries:
         raise GenerationRejected(
@@ -1477,9 +1657,11 @@ def generate_episode(
         "updated_at": created_at,
         "run_id": current_run().run_id,
         "review_parent_job_id": review_parent_job_id,
+        "recovery_parent_job_id": recovery_parent_job_id,
         "pins": pins,
         "transitions": [],
         "artifacts": {},
+        "checkpoints": [],
     }
     queue_entry = {
         "sequence": len(cast(list[dict[str, Any]], queue["entries"])) + 1,
@@ -1513,8 +1695,16 @@ def generate_episode(
         **final_review_evidence,
         "artifact_ref": relative_artifact_ref(data_root, final_review_path),
     }
-    for status in ("awaiting_span_confirmation", "queued", "extracting", "scripting"):
+    for status in ("awaiting_span_confirmation", "queued"):
         transition_job(data_root, queue, job, job_path, status)
+    checkpoint = persist_stage_checkpoint(data_root, job, job_path, "queued")
+    if pause_after_stage == "queued":
+        return paused_generation_outcome(queue, job, checkpoint=checkpoint)
+    transition_job(data_root, queue, job, job_path, "extracting")
+    checkpoint = persist_stage_checkpoint(data_root, job, job_path, "extracting")
+    if pause_after_stage == "extracting":
+        return paused_generation_outcome(queue, job, checkpoint=checkpoint)
+    transition_job(data_root, queue, job, job_path, "scripting")
 
     script, transformation_report, coverage_manifest = build_verbatim_script(source_index, session)
     cast(list[dict[str, Any]], transformation_report["entries"]).extend(
@@ -1550,6 +1740,9 @@ def generate_episode(
             **evidence,
             "artifact_ref": relative_artifact_ref(data_root, path),
         }
+    checkpoint = persist_stage_checkpoint(data_root, job, job_path, "scripting")
+    if pause_after_stage == "scripting":
+        return paused_generation_outcome(queue, job, checkpoint=checkpoint)
     transition_job(data_root, queue, job, job_path, "synthesizing")
     chunk_metadata, chunks = synthesize_fake_speech(script)
     chunk_artifacts: list[dict[str, Any]] = []
@@ -1570,6 +1763,9 @@ def generate_episode(
         **chunk_manifest_evidence,
         "artifact_ref": relative_artifact_ref(data_root, chunk_manifest_path),
     }
+    checkpoint = persist_stage_checkpoint(data_root, job, job_path, "synthesizing")
+    if pause_after_stage == "synthesizing":
+        return paused_generation_outcome(queue, job, checkpoint=checkpoint)
     transition_job(data_root, queue, job, job_path, "assembling")
     assembled_audio, transcript = assemble_wav_chunks(script, chunk_metadata, chunks)
     audio_path = job_root / "episode.wav"
@@ -1588,6 +1784,9 @@ def generate_episode(
         **transcript_evidence,
         "artifact_ref": relative_artifact_ref(data_root, transcript_path),
     }
+    checkpoint = persist_stage_checkpoint(data_root, job, job_path, "assembling")
+    if pause_after_stage == "assembling":
+        return paused_generation_outcome(queue, job, checkpoint=checkpoint)
     provider_provenance = {
         "schema_version": GENERATION_SCHEMA_VERSION,
         "policy_version": PROVIDER_POLICY_VERSION,
@@ -1664,18 +1863,31 @@ def generate_episode(
         "artifact_ref": relative_artifact_ref(data_root, validation_path),
     }
     if not validation["passed"]:
+        record_terminal_job_state(
+            data_root,
+            queue,
+            job,
+            job_path,
+            "failed",
+            reason="Episode validation rejected the completed durable artifacts.",
+            error={"code": "episode_validation_failed", "checks": validation["checks"]},
+        )
         raise GenerationRejected(
             "episode_validation_failed",
             "Episode evidence is incomplete; no ready result was published.",
             status_code=409,
             details={"checks": validation["checks"]},
         )
+    checkpoint = persist_stage_checkpoint(data_root, job, job_path, "validating")
+    if pause_after_stage == "validating":
+        return paused_generation_outcome(queue, job, checkpoint=checkpoint)
     transition_job(data_root, queue, job, job_path, "ready")
     job["completed_at"] = utc_now()
     job["trace_manifest_ref"] = relative_artifact_ref(data_root, trace_manifest_path)
     persist_json_artifact(
         job_path, job, media_type="application/vnd.ai-learning.generation-job+json"
     )
+    persist_stage_checkpoint(data_root, job, job_path, "ready")
     episode = {
         "schema_version": GENERATION_SCHEMA_VERSION,
         "episode_id": episode_id,
@@ -1717,6 +1929,388 @@ def generate_episode(
         checks=validation["checks"],
     )
     return {"episode": episode, "job": job, "queue": queue_view(queue)}
+
+
+@traced
+def current_generation_pins(
+    data_root: Path, workspace_id: str, plan_id: str, session_number: int
+) -> dict[str, Any]:
+    """Recompute all compatibility inputs for a requested recovery target.
+
+    Inputs:
+        data_root: Application data root containing immutable planning artifacts.
+        workspace_id: Target Source Document identity.
+        plan_id: Target confirmed Learning Plan identity.
+        session_number: Target one-based Listening Session.
+    Functionality:
+        Loads the same source/plan/session inputs as generation, incorporates exact retained
+        warning decisions and effective-source identity, and derives the complete current pin.
+    Outputs:
+        Immutable compatibility pin mapping suitable for an exact retry comparison.
+    Failures:
+        Raises GenerationRejected for invalid inputs or unresolved warnings and propagates JSON.
+    """
+    source_index, plan, session = load_generation_inputs(
+        data_root, workspace_id, plan_id, session_number
+    )
+    validate_session_source_coverage(source_index, session)
+    pins = build_job_pins(workspace_id, source_index, plan, session)
+    warnings = collect_session_warnings(source_index, session, pins)
+    unresolved, decisions = match_warning_resolutions(
+        warnings, read_warning_decisions(data_root, workspace_id)
+    )
+    if unresolved:
+        raise GenerationRejected(
+            "recovery_requires_extraction_review",
+            "Resolve current extraction warnings before retrying this job.",
+            status_code=409,
+            details={"warning_ids": [warning["warning_id"] for warning in unresolved]},
+        )
+    if decisions:
+        source_index = apply_warning_corrections(source_index, decisions)
+    pins["warning_resolution_sha256"] = stable_json_hash(decisions)
+    pins["effective_source_index_sha256"] = source_index["sha256"]
+    pins["compatibility_sha256"] = stable_json_hash(
+        {key: value for key, value in pins.items() if key != "compatibility_sha256"}
+    )
+    return pins
+
+
+@traced
+def compare_generation_compatibility(
+    previous_pins: dict[str, Any], current_pins: dict[str, Any]
+) -> dict[str, Any]:
+    """Explain whether two Generation Job input versions permit checkpoint reuse.
+
+    Inputs:
+        previous_pins: Immutable source, plan, policy, prompt, schema, and provider pins.
+        current_pins: Recomputed pins for the requested retry or replacement.
+    Functionality:
+        Compares each bounded pin independently and derives a stable before/after decision hash
+        without copying source text or binary values into the trace.
+    Outputs:
+        Mapping with compatibility boolean, changed fields, both hashes, and decision digest.
+    Failures:
+        Does not raise for JSON-compatible pin mappings.
+    """
+    keys = sorted(set(previous_pins) | set(current_pins))
+    changed = [key for key in keys if previous_pins.get(key) != current_pins.get(key)]
+    decision = {
+        "compatible": not changed,
+        "changed_fields": changed,
+        "before_sha256": stable_json_hash(previous_pins),
+        "after_sha256": stable_json_hash(current_pins),
+    }
+    decision["decision_sha256"] = stable_json_hash(decision)
+    return decision
+
+
+@traced
+def cancel_generation_job(data_root: Path, job_id: str) -> dict[str, Any]:
+    """Cancel one pending or active job only after its last atomic checkpoint is durable.
+
+    Inputs:
+        data_root: Application data root.
+        job_id: Exact UUID of a queued or active Generation Job.
+    Functionality:
+        Resolves current state, records cancel_requested, then commits a consistent cancelled
+        terminal record whose artifacts remain retained but can never publish an Episode.
+    Outputs:
+        Cancelled job and current bounded queue mappings.
+    Failures:
+        Raises GenerationRejected for missing, terminal, review-paused, or unsafe job identities.
+    """
+    queue, job, job_path, _ = locate_generation_job(data_root, job_id)
+    if job.get("status") not in RECOVERABLE_STAGE_STATUSES:
+        raise GenerationRejected(
+            "job_not_cancellable",
+            "Only queued or actively checkpointed generation can be cancelled here.",
+            status_code=409,
+            details={"status": job.get("status")},
+        )
+    interrupt_job(
+        data_root,
+        queue,
+        job,
+        job_path,
+        "cancel_requested",
+        reason="Learner requested cancellation after the current atomic checkpoint.",
+    )
+    record_terminal_job_state(
+        data_root,
+        queue,
+        job,
+        job_path,
+        "cancelled",
+        reason="Cancellation completed without publishing a partial Episode.",
+    )
+    return {"job": job, "queue": queue_view(queue)}
+
+
+@traced
+def clone_compatible_ready_job(
+    data_root: Path,
+    queue: dict[str, Any],
+    source_job: dict[str, Any],
+    source_job_path: Path,
+    compatibility: dict[str, Any],
+) -> dict[str, Any]:
+    """Create a new ready job version entirely from compatible retained checkpoints.
+
+    Inputs:
+        data_root: Application data root.
+        queue: Mutable durable FIFO mapping.
+        source_job: Prior ready job with complete validated artifacts.
+        source_job_path: Durable path to the prior job record.
+        compatibility: Exact successful before/after pin comparison.
+    Functionality:
+        Copies immutable artifact bytes into a distinguishable new job version, rewrites only
+        path references and causal metadata, records every reused checkpoint, and atomically
+        advances the Episode pointer without repeating model or speech work.
+    Outputs:
+        New ready Episode, cloned job, compatibility decision, and queue mappings.
+    Failures:
+        Raises GenerationRejected when the source is not ready/compatible and propagates copies.
+    """
+    if source_job.get("status") != "ready" or not compatibility.get("compatible"):
+        raise GenerationRejected(
+            "checkpoint_reuse_not_allowed",
+            "Only an exactly compatible ready job can reuse its complete checkpoint chain.",
+            status_code=409,
+        )
+    source_root = source_job_path.parent
+    jobs_root = source_root.parent
+    job_id = str(uuid4())
+    target_root = jobs_root / job_id
+    target_root.mkdir(parents=True, exist_ok=False)
+    for path in source_root.iterdir():
+        if path.name == "job.json":
+            continue
+        target = target_root / path.name
+        if path.is_dir():
+            shutil.copytree(path, target)
+        else:
+            shutil.copy2(path, target)
+    job = deepcopy(source_job)
+    old_job_id = str(source_job["job_id"])
+    timestamp = utc_now()
+    trace_manifest_path = data_root / "runs" / current_run().run_id / "manifest.json"
+    job.update(
+        {
+            "job_id": job_id,
+            "version": len(list(jobs_root.glob("*/job.json"))) + 1,
+            "created_at": timestamp,
+            "updated_at": timestamp,
+            "completed_at": timestamp,
+            "run_id": current_run().run_id,
+            "trace_manifest_ref": relative_artifact_ref(data_root, trace_manifest_path),
+            "recovery_parent_job_id": old_job_id,
+            "review_parent_job_id": None,
+            "transitions": [
+                {
+                    "from": "draft",
+                    "to": "ready",
+                    "at": timestamp,
+                    "run_id": current_run().run_id,
+                    "reason": "Reused an exactly compatible complete checkpoint chain.",
+                }
+            ],
+            "compatibility_decision": compatibility,
+            "reused_checkpoint_ids": [
+                checkpoint["checkpoint_id"] for checkpoint in source_job.get("checkpoints", [])
+            ],
+        }
+    )
+    for evidence in cast(dict[str, dict[str, Any]], job["artifacts"]).values():
+        evidence["path"] = str(evidence["path"]).replace(old_job_id, job_id)
+        evidence["artifact_ref"] = str(evidence["artifact_ref"]).replace(old_job_id, job_id)
+    job_path = target_root / "job.json"
+    persist_json_artifact(
+        job_path, job, media_type="application/vnd.ai-learning.generation-job+json"
+    )
+    cast(list[dict[str, Any]], queue["entries"]).append(
+        {
+            "sequence": len(cast(list[dict[str, Any]], queue["entries"])) + 1,
+            "job_id": job_id,
+            "episode_id": job["episode_id"],
+            "workspace_id": job["workspace_id"],
+            "status": "ready",
+            "created_at": timestamp,
+            "updated_at": timestamp,
+        }
+    )
+    persist_queue(data_root, queue)
+    episode_path = jobs_root.parent / "episode.json"
+    episode = cast(dict[str, Any], json.loads(episode_path.read_text(encoding="utf-8")))
+    episode["current_job_id"] = job_id
+    episode["current_job_version"] = job["version"]
+    episode["artifact_refs"] = {
+        name: evidence["artifact_ref"]
+        for name, evidence in cast(dict[str, dict[str, Any]], job["artifacts"]).items()
+    }
+    episode["trace_manifest_ref"] = job["trace_manifest_ref"]
+    episode["updated_at"] = timestamp
+    episode_digest = atomic_write_json(episode_path, episode)
+    record_artifact(
+        episode_path,
+        media_type="application/vnd.ai-learning.episode+json",
+        sha256=episode_digest,
+    )
+    current_run().record(
+        "generation_checkpoint_reused",
+        source_job_id=old_job_id,
+        job_id=job_id,
+        checkpoint_ids=job["reused_checkpoint_ids"],
+        compatibility=compatibility,
+    )
+    return {
+        "episode": episode,
+        "job": job,
+        "compatibility": compatibility,
+        "queue": queue_view(queue),
+    }
+
+
+@traced
+def retry_generation_job(
+    data_root: Path,
+    job_id: str,
+    *,
+    workspace_id: str | None = None,
+    plan_id: str | None = None,
+    session_number: int | None = None,
+    pause_after_stage: str | None = None,
+) -> dict[str, Any]:
+    """Retry a retained job with exact compatibility enforcement and causal evidence.
+
+    Inputs:
+        data_root: Application data root.
+        job_id: Exact prior Generation Job UUID.
+        workspace_id: Optional replacement Source Document identity.
+        plan_id: Optional replacement confirmed Learning Plan identity.
+        session_number: Optional replacement Listening Session.
+        pause_after_stage: Optional recovery QA/operator checkpoint boundary.
+    Functionality:
+        Recomputes every current pin, reuses a complete ready checkpoint chain only on an exact
+        match, marks obsolete pending work stale when any pin changed, and otherwise launches a
+        distinguishable causally linked fresh version.
+    Outputs:
+        Ready or paused replacement outcome plus the explicit compatibility decision.
+    Failures:
+        Raises GenerationRejected for unsafe identities, unresolved reviews, or active compatible
+        work that must be cancelled before retrying.
+    """
+    queue, source_job, source_job_path, _ = locate_generation_job(data_root, job_id)
+    target_workspace = workspace_id or str(source_job["workspace_id"])
+    target_plan = plan_id or str(source_job["plan_id"])
+    target_session = session_number or int(source_job["session_number"])
+    current_pins = current_generation_pins(data_root, target_workspace, target_plan, target_session)
+    compatibility = compare_generation_compatibility(
+        cast(dict[str, Any], source_job["pins"]), current_pins
+    )
+    current_run().record(
+        "generation_compatibility_decided",
+        source_job_id=job_id,
+        target_workspace_id=target_workspace,
+        target_plan_id=target_plan,
+        target_session_number=target_session,
+        compatibility=compatibility,
+    )
+    if compatibility["compatible"] and source_job.get("status") == "ready":
+        return clone_compatible_ready_job(
+            data_root, queue, source_job, source_job_path, compatibility
+        )
+    if source_job.get("status") in RECOVERABLE_STAGE_STATUSES:
+        if compatibility["compatible"]:
+            raise GenerationRejected(
+                "active_job_requires_cancellation",
+                "Cancel active compatible work before retrying its checkpoints.",
+                status_code=409,
+                details={"job_id": job_id, "status": source_job.get("status")},
+            )
+        record_terminal_job_state(
+            data_root,
+            queue,
+            source_job,
+            source_job_path,
+            "stale",
+            reason="Current generation inputs no longer match this queued or active job.",
+        )
+    outcome = generate_episode(
+        data_root,
+        target_workspace,
+        plan_id=target_plan,
+        session_number=target_session,
+        pause_after_stage=pause_after_stage,
+        recovery_parent_job_id=job_id,
+    )
+    outcome["compatibility"] = compatibility
+    replacement = cast(dict[str, Any], outcome["job"])
+    replacement["compatibility_decision"] = compatibility
+    _, _, replacement_path, _ = locate_generation_job(data_root, str(replacement["job_id"]))
+    persist_json_artifact(
+        replacement_path,
+        replacement,
+        media_type="application/vnd.ai-learning.generation-job+json",
+    )
+    return outcome
+
+
+@traced
+def supersede_generation_job(
+    data_root: Path,
+    job_id: str,
+    *,
+    workspace_id: str | None = None,
+    plan_id: str | None = None,
+    session_number: int | None = None,
+    pause_after_stage: str | None = None,
+) -> dict[str, Any]:
+    """Replace pending or running work without allowing it to publish afterward.
+
+    Inputs:
+        data_root: Application data root.
+        job_id: Exact queued or active Generation Job UUID to replace.
+        workspace_id: Optional replacement Source Document identity.
+        plan_id: Optional replacement Learning Plan identity.
+        session_number: Optional replacement Listening Session.
+        pause_after_stage: Optional replacement checkpoint boundary.
+    Functionality:
+        Commits the old job as superseded with retained-unpublished artifacts before creating a
+        distinct replacement; any later action against the old job is rejected by terminal state.
+    Outputs:
+        Replacement generation outcome with the superseded parent job.
+    Failures:
+        Raises GenerationRejected when the target is not pending/active or replacement fails.
+    """
+    queue, job, job_path, _ = locate_generation_job(data_root, job_id)
+    if job.get("status") not in RECOVERABLE_STAGE_STATUSES:
+        raise GenerationRejected(
+            "job_not_supersedable",
+            "Only queued or actively checkpointed work can be superseded.",
+            status_code=409,
+            details={"status": job.get("status")},
+        )
+    record_terminal_job_state(
+        data_root,
+        queue,
+        job,
+        job_path,
+        "superseded",
+        reason="Learner replaced this job before it could publish an Episode.",
+    )
+    target_workspace = workspace_id or str(job["workspace_id"])
+    target_plan = plan_id or str(job["plan_id"])
+    target_session = session_number or int(job["session_number"])
+    outcome = generate_episode(
+        data_root,
+        target_workspace,
+        plan_id=target_plan,
+        session_number=target_session,
+        pause_after_stage=pause_after_stage,
+        recovery_parent_job_id=job_id,
+    )
+    return {"superseded_job": job, **outcome}
 
 
 @traced

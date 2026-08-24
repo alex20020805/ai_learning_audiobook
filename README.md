@@ -1,12 +1,14 @@
 # AI Learning Audiobook
 
-Tickets 01–04 provide a private, local-first browser surface and Local Orchestrator for
+Tickets 01–05 provide a private, local-first browser surface and Local Orchestrator for
 importing a native-text PDF into an immutable, content-addressed Book Workspace, confirming
 a chapter span, creating a provenance-preserving Source Index, and packing a provisional
 Learning Plan. A confirmed Listening Session can then run through a retained, versioned,
 verbatim Episode Generation Job with deterministic no-network test audio. Extraction warnings
 pause before scripting when human evidence review is required, and immutable decisions can
 correct, rerun, safely approve, or cancel the exact affected input version.
+Every durable generation stage is content-addressed. Learners can deliberately pause, cancel,
+retry, or supersede jobs without publishing partial or obsolete work.
 
 ## Run locally
 
@@ -32,6 +34,8 @@ The implemented API is:
 - `GET /api/generation-jobs/{job_id}` for a retained job and its extraction-review evidence;
 - `POST /api/generation-jobs/{job_id}/warnings/{warning_id}/decisions` for an exact-version
   correction, rerun, safe approval, or cancellation decision;
+- `POST /api/generation-jobs/{job_id}/actions` for checkpoint-safe cancellation, exact-pin
+  retry, or terminal-first supersession;
 - `GET /api/generation-queue` for the single durable FIFO and active-job evidence;
 - `GET /api/book-workspaces/{workspace_id}/episodes` for retained ready Episodes;
 - `GET /api/book-workspaces/{workspace_id}/episodes/{episode_id}` for complete structured
@@ -72,5 +76,12 @@ Warnings are classified as `blocking`, `review_required`, or `informational`. Bl
 conditions cannot be approved and never reach scripting or speech. Review-required jobs show
 bounded page evidence and permitted actions, while informational warnings remain visible in the
 published Episode evidence without interrupting a clean run.
+
+Generation requests may set `pause_after_stage` to one of `queued`, `extracting`, `scripting`,
+`synthesizing`, `assembling`, or `validating` for an operator-controlled checkpoint run. Each
+checkpoint binds source, plan, duration, prompt, schema, provider policy, prior checkpoint, and
+artifact hashes. Exact ready retries reuse the complete chain without repeating synthesis;
+incompatible pending work becomes `stale`. Cancelled, failed, stale, and superseded work keeps
+its checkpoints, errors, costs, causal history, and retained-not-published dispositions.
 
 The learner-authorized book fixture belongs under `test-data/private/`, which is ignored by Git. Do not publish or redistribute it.

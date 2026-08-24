@@ -89,6 +89,16 @@ PRIVATE_APPLICATION_HTML = """<!doctype html>
         transformations, transcript, 24 kHz WAV, validation, provenance, cost, and trace.</p>
       <label for="generation-session">Confirmed Listening Session</label>
       <select id="generation-session"></select>
+      <label for="pause-after-stage">Pause after durable stage (optional)</label>
+      <select id="pause-after-stage">
+        <option value="">Run automatically to ready</option>
+        <option value="queued">Queued</option>
+        <option value="extracting">Extracting</option>
+        <option value="scripting">Scripting</option>
+        <option value="synthesizing">Synthesizing</option>
+        <option value="assembling">Assembling</option>
+        <option value="validating">Validating</option>
+      </select>
       <button id="generate-episode" type="button">Generate deterministic Episode</button>
       <p id="generation-status" role="status" aria-live="polite"></p>
       <pre id="generation-result" aria-label="Episode Generation result">No Episode generated.</pre>
@@ -112,6 +122,16 @@ PRIVATE_APPLICATION_HTML = """<!doctype html>
       </div>
       <h3>Durable FIFO queue</h3>
       <pre id="queue-result" aria-label="Generation queue">Queue not loaded.</pre>
+      <label for="recovery-job">Generation Job</label>
+      <select id="recovery-job"></select>
+      <label for="recovery-action">Recovery action</label>
+      <select id="recovery-action">
+        <option value="cancel">Cancel after the current checkpoint</option>
+        <option value="retry">Retry with exact current inputs</option>
+        <option value="supersede">Supersede with current plan selection</option>
+      </select>
+      <button id="apply-recovery-action" type="button">Apply recovery action</button>
+      <p id="recovery-status" role="status" aria-live="polite"></p>
       <button id="refresh-episodes" type="button">Refresh retained Episodes</button>
       <pre id="episode-result" aria-label="Retained Episodes">No retained Episodes loaded.</pre>
     </section>
@@ -139,10 +159,15 @@ PRIVATE_APPLICATION_HTML = """<!doctype html>
     const planningResult = document.querySelector("#planning-result");
     const generationSection = document.querySelector("#generation");
     const generationSessionInput = document.querySelector("#generation-session");
+    const pauseAfterStageInput = document.querySelector("#pause-after-stage");
     const generateEpisodeButton = document.querySelector("#generate-episode");
     const generationStatus = document.querySelector("#generation-status");
     const generationResult = document.querySelector("#generation-result");
     const queueResult = document.querySelector("#queue-result");
+    const recoveryJobInput = document.querySelector("#recovery-job");
+    const recoveryActionInput = document.querySelector("#recovery-action");
+    const applyRecoveryActionButton = document.querySelector("#apply-recovery-action");
+    const recoveryStatus = document.querySelector("#recovery-status");
     const refreshEpisodesButton = document.querySelector("#refresh-episodes");
     const episodeResult = document.querySelector("#episode-result");
     const episodeAudio = document.querySelector("#episode-audio");
@@ -291,11 +316,11 @@ PRIVATE_APPLICATION_HTML = """<!doctype html>
      */
     function summarizeEpisodePayload(payload) {
       if (payload.error) return {run_id: payload.run_id, error: payload.error};
-      const episode = payload.episode || payload;
+      const episode = payload.episode === null ? null : (payload.episode || payload);
       const job = payload.job || {};
       return {
         run_id: payload.run_id,
-        episode: {
+        episode: episode ? {
           episode_id: episode.episode_id,
           status: episode.status,
           plan_id: episode.plan_id,
@@ -317,7 +342,7 @@ PRIVATE_APPLICATION_HTML = """<!doctype html>
             .map((warning) => warning.severity),
           warning_decision_count: (episode.warning_decisions || []).length,
           trace_manifest_ref: episode.trace_manifest_ref
-        },
+        } : null,
         job: job.job_id ? {
           job_id: job.job_id,
           version: job.version,
@@ -442,6 +467,17 @@ PRIVATE_APPLICATION_HTML = """<!doctype html>
       const payload = await response.json();
       if (!response.ok) throw new Error(payload.error.message);
       queueResult.textContent = JSON.stringify(payload.queue, null, 2);
+      const selected = recoveryJobInput.value;
+      recoveryJobInput.replaceChildren();
+      for (const entry of [...payload.queue.entries].reverse()) {
+        recoveryJobInput.append(new Option(
+          `v${entry.sequence} ${entry.status} — ${entry.job_id}`,
+          entry.job_id
+        ));
+      }
+      if ([...recoveryJobInput.options].some((option) => option.value === selected)) {
+        recoveryJobInput.value = selected;
+      }
     }
 
     /**
@@ -510,7 +546,8 @@ PRIVATE_APPLICATION_HTML = """<!doctype html>
           headers: {"content-type": "application/json"},
           body: JSON.stringify({
             plan_id: activePlanId,
-            session_number: Number(generationSessionInput.value)
+            session_number: Number(generationSessionInput.value),
+            pause_after_stage: pauseAfterStageInput.value || null
           })
         });
         const payload = await response.json();
@@ -522,16 +559,63 @@ PRIVATE_APPLICATION_HTML = """<!doctype html>
             : "Review extraction evidence before scripting.";
         } else {
           showExtractionReview(null, null);
-          generationStatus.textContent = response.ok
-            ? "Deterministic Episode is ready and retained locally."
-            : payload.error.message;
+          generationStatus.textContent = payload.checkpoint
+            ? `Paused safely after ${payload.checkpoint.stage}; choose a recovery action.`
+            : (response.ok
+              ? "Deterministic Episode is ready and retained locally."
+              : payload.error.message);
         }
         await refreshGenerationQueue();
+        if (payload.job?.job_id) recoveryJobInput.value = payload.job.job_id;
         await refreshRetainedEpisodes();
       } catch (error) {
         generationStatus.textContent = `Generation failed: ${error.message}`;
       } finally {
         generateEpisodeButton.disabled = false;
+      }
+    }
+
+    /**
+     * Inputs: none; reads the visible job, action, replacement, and pause controls.
+     * Functionality: submits cancellation, exact retry, or terminal-first supersession and
+     * refreshes queue and Episode evidence from the orchestrator.
+     * Outputs: Promise<void> after learner-visible durable views are refreshed.
+     * Failures: reports transport/domain errors and always re-enables the action button.
+     */
+    async function submitGenerationJobAction() {
+      if (!recoveryJobInput.value) {
+        recoveryStatus.textContent = "Select a retained Generation Job.";
+        return;
+      }
+      applyRecoveryActionButton.disabled = true;
+      recoveryStatus.textContent = "Applying the durable recovery decision…";
+      try {
+        const action = recoveryActionInput.value;
+        const replacement = action === "cancel" ? {} : {
+          workspace_id: activeWorkspaceId,
+          plan_id: activePlanId,
+          session_number: Number(generationSessionInput.value),
+          pause_after_stage: pauseAfterStageInput.value || null
+        };
+        const response = await fetch(`/api/generation-jobs/${recoveryJobInput.value}/actions`, {
+          method: "POST",
+          headers: {"content-type": "application/json"},
+          body: JSON.stringify({action, ...replacement})
+        });
+        const payload = await response.json();
+        generationResult.textContent = JSON.stringify(summarizeEpisodePayload(payload), null, 2);
+        recoveryStatus.textContent = payload.error
+          ? payload.error.message
+          : (payload.episode
+            ? "Recovery completed; the replacement Episode is ready."
+            : `Job is now ${payload.job?.status || payload.superseded_job?.status}.`);
+        await refreshGenerationQueue();
+        if (payload.job?.job_id) recoveryJobInput.value = payload.job.job_id;
+        await refreshRetainedEpisodes();
+      } catch (error) {
+        recoveryStatus.textContent = `Recovery failed: ${error.message}`;
+      } finally {
+        applyRecoveryActionButton.disabled = false;
       }
     }
 
@@ -679,6 +763,7 @@ PRIVATE_APPLICATION_HTML = """<!doctype html>
     generateEpisodeButton.addEventListener("click", submitEpisodeGeneration);
     reviewWarningInput.addEventListener("change", renderReviewWarning);
     applyReviewDecisionButton.addEventListener("click", submitReviewDecision);
+    applyRecoveryActionButton.addEventListener("click", submitGenerationJobAction);
     refreshEpisodesButton.addEventListener("click", refreshGenerationView);
 
     refreshWorkspaces().catch((error) => {
