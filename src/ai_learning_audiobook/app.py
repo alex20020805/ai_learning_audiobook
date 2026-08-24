@@ -11,6 +11,15 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict
 from starlette.responses import Response
 
+from ai_learning_audiobook.delivery_service import (
+    DeliveryRejected,
+    configure_delivery,
+    deliver_episode,
+    emit_status_notification,
+    list_notifications,
+    read_complete_episode_result,
+    read_delivery_configuration,
+)
 from ai_learning_audiobook.generation_service import (
     GenerationRejected,
     cancel_generation_job,
@@ -112,6 +121,15 @@ class PaidApprovalDecisionRequest(BaseModel):
 
     approve: bool
     override_budget: bool = False
+
+
+class DeliveryConfigurationRequest(BaseModel):
+    """Strict HTTP input for one explicitly approved delivery destination."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    destination: str
+    notification_mode: str = "in_app"
 
 
 def create_app(data_root: Path) -> FastAPI:
@@ -428,6 +446,13 @@ def create_app(data_root: Path) -> FastAPI:
             )
         except GenerationRejected as error:
             current_run().record("validation_completed", outcome="rejected", error_code=error.code)
+            emit_status_notification(
+                data_root,
+                event_type="failure",
+                job_id=None,
+                episode_id=None,
+                message="Episode generation failed; inspect the correlated run for recovery.",
+            )
             return JSONResponse(
                 status_code=error.status_code,
                 content={
@@ -441,6 +466,22 @@ def create_app(data_root: Path) -> FastAPI:
             )
         paused = outcome.get("episode") is None
         review_paused = outcome.get("review") is not None
+        if review_paused:
+            emit_status_notification(
+                data_root,
+                event_type="review",
+                job_id=str(outcome["job"]["job_id"]),
+                episode_id=None,
+                message="Extraction evidence needs review before generation can continue.",
+            )
+        elif not paused:
+            emit_status_notification(
+                data_root,
+                event_type="readiness",
+                job_id=str(outcome["job"]["job_id"]),
+                episode_id=str(outcome["episode"]["episode_id"]),
+                message="Episode is ready for local inspection.",
+            )
         return JSONResponse(
             status_code=409 if review_paused else (202 if paused else 201),
             content={"run_id": current_run().run_id, **outcome},
@@ -630,6 +671,13 @@ def create_app(data_root: Path) -> FastAPI:
             )
         except ProviderRejected as error:
             current_run().record("validation_completed", outcome="rejected", error_code=error.code)
+            emit_status_notification(
+                data_root,
+                event_type="failure",
+                job_id=None,
+                episode_id=None,
+                message="Provider routing stopped safely; inspect the correlated run.",
+            )
             return JSONResponse(
                 status_code=error.status_code,
                 content={
@@ -640,6 +688,22 @@ def create_app(data_root: Path) -> FastAPI:
                         "details": error.details,
                     },
                 },
+            )
+        if outcome.get("approval"):
+            emit_status_notification(
+                data_root,
+                event_type="paid_approval",
+                job_id=str(outcome["job"]["job_id"]),
+                episode_id=None,
+                message="One exact provider attempt is awaiting paid approval.",
+            )
+        else:
+            emit_status_notification(
+                data_root,
+                event_type="readiness",
+                job_id=str(outcome["job"]["job_id"]),
+                episode_id=str(outcome["episode"]["episode_id"]),
+                message="Provider-routed Episode is ready for inspection and delivery.",
             )
         return JSONResponse(
             status_code=409 if outcome.get("approval") else 201,
@@ -674,6 +738,13 @@ def create_app(data_root: Path) -> FastAPI:
             )
         except ProviderRejected as error:
             current_run().record("validation_completed", outcome="rejected", error_code=error.code)
+            emit_status_notification(
+                data_root,
+                event_type="failure",
+                job_id=None,
+                episode_id=None,
+                message="Paid provider decision did not continue; inspect the approval evidence.",
+            )
             return JSONResponse(
                 status_code=error.status_code,
                 content={
@@ -684,6 +755,14 @@ def create_app(data_root: Path) -> FastAPI:
                         "details": error.details,
                     },
                 },
+            )
+        if outcome.get("episode"):
+            emit_status_notification(
+                data_root,
+                event_type="readiness",
+                job_id=str(outcome["job"]["job_id"]),
+                episode_id=str(outcome["episode"]["episode_id"]),
+                message="Approved provider attempt completed; Episode is ready.",
             )
         return JSONResponse(
             status_code=201 if outcome.get("episode") else 200,
@@ -709,6 +788,159 @@ def create_app(data_root: Path) -> FastAPI:
                 "run_id": current_run().run_id,
                 "queue": queue_view(read_generation_queue(data_root)),
             }
+        )
+
+    @app.put("/api/delivery-configuration")
+    @traced
+    async def put_delivery_configuration(
+        configuration_request: DeliveryConfigurationRequest,
+    ) -> JSONResponse:
+        """Approve one exact copy-only output folder and notification behavior.
+
+        Inputs:
+            configuration_request: Strict absolute destination and notification mode selection.
+        Functionality:
+            Revalidates a canonical existing non-link directory and persists explicit local
+            approval without writing or scanning destination content.
+        Outputs:
+            HTTP 200 with retained delivery configuration or stable rejection.
+        Failures:
+            Converts DeliveryRejected into its declared response and propagates unexpected writes.
+        """
+        try:
+            configuration = configure_delivery(
+                data_root,
+                destination=configuration_request.destination,
+                notification_mode=configuration_request.notification_mode,
+            )
+        except DeliveryRejected as error:
+            return JSONResponse(
+                status_code=error.status_code,
+                content={
+                    "run_id": current_run().run_id,
+                    "error": {
+                        "code": error.code,
+                        "message": error.message,
+                        "details": error.details,
+                    },
+                },
+            )
+        return JSONResponse(
+            content={"run_id": current_run().run_id, "configuration": configuration}
+        )
+
+    @app.get("/api/delivery-configuration")
+    @traced
+    async def get_delivery_configuration() -> JSONResponse:
+        """Inspect the currently approved delivery destination and capability claims.
+
+        Inputs:
+            None.
+        Functionality:
+            Reads and revalidates the exact approved configuration without touching its contents.
+        Outputs:
+            JSON configuration or stable unconfigured/changed response.
+        Failures:
+            Converts DeliveryRejected into its declared response and propagates corrupt JSON.
+        """
+        try:
+            configuration = read_delivery_configuration(data_root)
+        except DeliveryRejected as error:
+            return JSONResponse(
+                status_code=error.status_code,
+                content={
+                    "run_id": current_run().run_id,
+                    "error": {
+                        "code": error.code,
+                        "message": error.message,
+                        "details": error.details,
+                    },
+                },
+            )
+        return JSONResponse(
+            content={"run_id": current_run().run_id, "configuration": configuration}
+        )
+
+    @app.post("/api/book-workspaces/{workspace_id}/episodes/{episode_id}/deliveries")
+    @traced
+    async def post_episode_delivery(workspace_id: str, episode_id: str) -> JSONResponse:
+        """Copy one complete M4A to the approved destination and update plan progress.
+
+        Inputs:
+            workspace_id: Exact immutable Book Workspace identity.
+            episode_id: Exact ready provider-routed Episode identity.
+        Functionality:
+            Delegates copy-only atomic delivery, hash verification, honest offline claim,
+            idempotent retry, session completion, next unlock, and status notification.
+        Outputs:
+            HTTP 201 delivered outcome or stable actionable failure with local result preserved.
+        Failures:
+            Converts DeliveryRejected into its declared response and propagates unexpected I/O.
+        """
+        try:
+            outcome = deliver_episode(data_root, workspace_id, episode_id)
+        except (DeliveryRejected, GenerationRejected) as error:
+            return JSONResponse(
+                status_code=error.status_code,
+                content={
+                    "run_id": current_run().run_id,
+                    "error": {
+                        "code": error.code,
+                        "message": error.message,
+                        "details": error.details,
+                    },
+                },
+            )
+        return JSONResponse(status_code=201, content={"run_id": current_run().run_id, **outcome})
+
+    @app.get("/api/book-workspaces/{workspace_id}/episodes/{episode_id}/result")
+    @traced
+    async def get_complete_episode_result(workspace_id: str, episode_id: str) -> JSONResponse:
+        """Inspect a complete Episode, trust evidence, delivery history, and progress.
+
+        Inputs:
+            workspace_id: Exact immutable Book Workspace identity.
+            episode_id: Exact retained Episode identity.
+        Functionality:
+            Assembles local transcript/page references, transformations, validation, provider,
+            cost, M4A, trace, delivery, offline-claim, and unlock evidence in one response.
+        Outputs:
+            Complete structured JSON result or a stable missing/unsafe artifact response.
+        Failures:
+            Converts GenerationRejected/DeliveryRejected and propagates unexpected JSON errors.
+        """
+        try:
+            result = read_complete_episode_result(data_root, workspace_id, episode_id)
+        except (DeliveryRejected, GenerationRejected) as error:
+            return JSONResponse(
+                status_code=error.status_code,
+                content={
+                    "run_id": current_run().run_id,
+                    "error": {
+                        "code": error.code,
+                        "message": error.message,
+                        "details": error.details,
+                    },
+                },
+            )
+        return JSONResponse(content={"run_id": current_run().run_id, **result})
+
+    @app.get("/api/notifications")
+    @traced
+    async def get_notifications() -> JSONResponse:
+        """List source-free in-app review, approval, failure, readiness, and delivery status.
+
+        Inputs:
+            None.
+        Functionality:
+            Reads retained notification records without invoking the optional macOS surface.
+        Outputs:
+            JSON list ordered by retained creation timestamp and notification identity.
+        Failures:
+            Propagates filesystem and JSON corruption errors.
+        """
+        return JSONResponse(
+            content={"run_id": current_run().run_id, "notifications": list_notifications(data_root)}
         )
 
     @app.get("/api/book-workspaces/{workspace_id}/episodes")

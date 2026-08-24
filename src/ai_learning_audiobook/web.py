@@ -165,6 +165,24 @@ PRIVATE_APPLICATION_HTML = """<!doctype html>
         <button id="apply-paid-decision" type="button">Apply paid decision</button>
         <p id="paid-approval-status" role="status" aria-live="polite"></p>
       </div>
+      <h3>Complete result and offline delivery</h3>
+      <label for="delivery-destination">Approved iCloud Drive output folder</label>
+      <input id="delivery-destination" type="text"
+        placeholder="/Users/you/Library/Mobile Documents/com~apple~CloudDocs/AI Audiobooks">
+      <label for="notification-mode">Status notifications</label>
+      <select id="notification-mode">
+        <option value="in_app">In-app only</option>
+        <option value="none">No notifications</option>
+        <option value="macos">In-app and macOS</option>
+      </select>
+      <button id="approve-delivery-destination" type="button">Approve delivery folder</button>
+      <label for="complete-episode">Ready Episode</label>
+      <select id="complete-episode"></select>
+      <button id="inspect-complete-result" type="button">Inspect complete trust evidence</button>
+      <button id="deliver-episode" type="button">Copy only M4A to approved folder</button>
+      <p id="delivery-status" role="status" aria-live="polite"></p>
+      <pre id="complete-result" aria-label="Complete Episode result">No result selected.</pre>
+      <pre id="notification-result" aria-label="In-app notifications">No notifications.</pre>
       <button id="refresh-episodes" type="button">Refresh retained Episodes</button>
       <pre id="episode-result" aria-label="Retained Episodes">No retained Episodes loaded.</pre>
     </section>
@@ -215,6 +233,17 @@ PRIVATE_APPLICATION_HTML = """<!doctype html>
     const overrideProviderBudgetInput = document.querySelector("#override-provider-budget");
     const applyPaidDecisionButton = document.querySelector("#apply-paid-decision");
     const paidApprovalStatus = document.querySelector("#paid-approval-status");
+    const deliveryDestinationInput = document.querySelector("#delivery-destination");
+    const notificationModeInput = document.querySelector("#notification-mode");
+    const approveDeliveryDestinationButton = document.querySelector(
+      "#approve-delivery-destination"
+    );
+    const completeEpisodeInput = document.querySelector("#complete-episode");
+    const inspectCompleteResultButton = document.querySelector("#inspect-complete-result");
+    const deliverEpisodeButton = document.querySelector("#deliver-episode");
+    const deliveryStatus = document.querySelector("#delivery-status");
+    const completeResult = document.querySelector("#complete-result");
+    const notificationResult = document.querySelector("#notification-result");
     const refreshEpisodesButton = document.querySelector("#refresh-episodes");
     const episodeResult = document.querySelector("#episode-result");
     const episodeAudio = document.querySelector("#episode-audio");
@@ -502,6 +531,7 @@ PRIVATE_APPLICATION_HTML = """<!doctype html>
       await refreshGenerationQueue();
       await refreshRetainedEpisodes();
       await restorePendingReview();
+      await refreshNotifications();
     }
 
     /**
@@ -566,6 +596,17 @@ PRIVATE_APPLICATION_HTML = """<!doctype html>
       if (!response.ok) throw new Error(payload.error.message);
       const summaries = payload.episodes.map((episode) => summarizeEpisodePayload(episode).episode);
       episodeResult.textContent = JSON.stringify(summaries, null, 2);
+      const selectedEpisode = completeEpisodeInput.value;
+      completeEpisodeInput.replaceChildren();
+      for (const episode of [...payload.episodes].reverse()) {
+        completeEpisodeInput.append(new Option(
+          `Session ${episode.session_number} v${episode.current_job_version} — ${episode.status}`,
+          episode.episode_id
+        ));
+      }
+      if ([...completeEpisodeInput.options].some(
+        (option) => option.value === selectedEpisode
+      )) completeEpisodeInput.value = selectedEpisode;
       const latest = payload.episodes.at(-1);
       if (latest) {
         episodeAudio.src = `/api/book-workspaces/${activeWorkspaceId}/episodes/`
@@ -769,6 +810,104 @@ PRIVATE_APPLICATION_HTML = """<!doctype html>
     }
 
     /**
+     * Inputs: none; reads the explicitly typed output folder and notification mode controls.
+     * Functionality: asks the orchestrator to approve one canonical existing copy-only folder.
+     * Outputs: Promise<void> after the retained configuration or rejection is displayed.
+     * Failures: reports transport/domain errors and always re-enables the approval button.
+     */
+    async function submitDeliveryConfiguration() {
+      approveDeliveryDestinationButton.disabled = true;
+      deliveryStatus.textContent = "Validating the exact delivery folder…";
+      try {
+        const response = await fetch("/api/delivery-configuration", {
+          method: "PUT",
+          headers: {"content-type": "application/json"},
+          body: JSON.stringify({
+            destination: deliveryDestinationInput.value,
+            notification_mode: notificationModeInput.value
+          })
+        });
+        const payload = await response.json();
+        deliveryStatus.textContent = response.ok
+          ? "Delivery folder approved for copy-only M4A output."
+          : payload.error.message;
+      } catch (error) {
+        deliveryStatus.textContent = `Delivery configuration failed: ${error.message}`;
+      } finally {
+        approveDeliveryDestinationButton.disabled = false;
+      }
+    }
+
+    /**
+     * Inputs: none; reads the active workspace and selected retained Episode identity.
+     * Functionality: loads transcript/page references, transformations, validation, provider,
+     * cost, trace, M4A, delivery history, offline claim, and progress in one complete view.
+     * Outputs: Promise<void> after complete local trust evidence is rendered.
+     * Failures: reports missing/unsafe result or transport errors without changing the Episode.
+     */
+    async function inspectCompleteEpisode() {
+      if (!activeWorkspaceId || !completeEpisodeInput.value) return;
+      try {
+        const response = await fetch(
+          `/api/book-workspaces/${activeWorkspaceId}/episodes/`
+            + `${completeEpisodeInput.value}/result`
+        );
+        const payload = await response.json();
+        completeResult.textContent = JSON.stringify(payload, null, 2);
+        deliveryStatus.textContent = response.ok
+          ? "Complete trust evidence loaded; binary M4A remains separately streamable."
+          : payload.error.message;
+      } catch (error) {
+        deliveryStatus.textContent = `Result inspection failed: ${error.message}`;
+      }
+    }
+
+    /**
+     * Inputs: none; reads the active workspace and selected complete Episode.
+     * Functionality: requests a copy-only, hash-verified delivery, then reloads complete result,
+     * retained Episodes, queue, progress evidence, and source-free notifications.
+     * Outputs: Promise<void> after success or actionable failure is displayed.
+     * Failures: reports domain/transport errors and always re-enables the delivery button.
+     */
+    async function submitEpisodeDelivery() {
+      if (!activeWorkspaceId || !completeEpisodeInput.value) return;
+      deliverEpisodeButton.disabled = true;
+      deliveryStatus.textContent = "Copying and verifying only the finished M4A…";
+      try {
+        const response = await fetch(
+          `/api/book-workspaces/${activeWorkspaceId}/episodes/`
+            + `${completeEpisodeInput.value}/deliveries`,
+          {method: "POST"}
+        );
+        const payload = await response.json();
+        deliveryStatus.textContent = response.ok
+          ? payload.delivery.offline_retention_claim
+          : payload.error.message;
+        await inspectCompleteEpisode();
+        await refreshRetainedEpisodes();
+        await refreshGenerationQueue();
+        await refreshNotifications();
+      } catch (error) {
+        deliveryStatus.textContent = `Delivery failed: ${error.message}`;
+      } finally {
+        deliverEpisodeButton.disabled = false;
+      }
+    }
+
+    /**
+     * Inputs: none; reads the public source-free notification collection.
+     * Functionality: refreshes review, paid approval, failure, readiness, and delivery statuses.
+     * Outputs: Promise<void> after the ordered in-app notification evidence is rendered.
+     * Failures: rejects when the collection request or JSON parsing fails.
+     */
+    async function refreshNotifications() {
+      const response = await fetch("/api/notifications");
+      const payload = await response.json();
+      if (!response.ok) throw new Error(payload.error.message);
+      notificationResult.textContent = JSON.stringify(payload.notifications, null, 2);
+    }
+
+    /**
      * Inputs: none; reads the active paused job, warning, action, and optional correction text.
      * Functionality: submits one exact-version decision, displays a linked continuation or
      * cancellation, and refreshes queue/Episode/audio evidence.
@@ -915,6 +1054,9 @@ PRIVATE_APPLICATION_HTML = """<!doctype html>
     applyRecoveryActionButton.addEventListener("click", submitGenerationJobAction);
     generateProviderEpisodeButton.addEventListener("click", submitProviderGeneration);
     applyPaidDecisionButton.addEventListener("click", submitPaidDecision);
+    approveDeliveryDestinationButton.addEventListener("click", submitDeliveryConfiguration);
+    inspectCompleteResultButton.addEventListener("click", inspectCompleteEpisode);
+    deliverEpisodeButton.addEventListener("click", submitEpisodeDelivery);
     refreshEpisodesButton.addEventListener("click", refreshGenerationView);
 
     refreshWorkspaces().catch((error) => {

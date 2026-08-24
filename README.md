@@ -1,6 +1,6 @@
 # AI Learning Audiobook
 
-Tickets 01–06 provide a private, local-first browser surface and Local Orchestrator for
+Tickets 01–07 provide a private, local-first browser surface and Local Orchestrator for
 importing a native-text PDF into an immutable, content-addressed Book Workspace, confirming
 a chapter span, creating a provenance-preserving Source Index, and packing a provisional
 Learning Plan. A confirmed Listening Session can then run through a retained, versioned,
@@ -11,6 +11,8 @@ Every durable generation stage is content-addressed. Learners can deliberately p
 retry, or supersede jobs without publishing partial or obsolete work.
 Stage-specific provider routes share one validated request/result contract, separately billed
 routes pause for exact one-attempt approval, and provider-routed Episodes include AAC-LC/M4A.
+Complete results can be inspected locally and their M4A alone can be copied to one explicitly
+approved output folder with honest delivery/progress evidence.
 
 ## Run locally
 
@@ -47,6 +49,12 @@ The implemented API is:
 - `GET /api/book-workspaces/{workspace_id}/episodes/{episode_id}/audio` for retained test WAV;
 - `GET /api/book-workspaces/{workspace_id}/episodes/{episode_id}/m4a` for provider-routed
   AAC-LC/M4A range streaming;
+- `PUT`/`GET /api/delivery-configuration` for one exact approved folder and notification mode;
+- `POST /api/book-workspaces/{workspace_id}/episodes/{episode_id}/deliveries` for copy-only,
+  hash-verified, retryable M4A delivery;
+- `GET /api/book-workspaces/{workspace_id}/episodes/{episode_id}/result` for transcript/page,
+  transformation, validation, provider, cost, trace, M4A, delivery, and progress evidence;
+- `GET /api/notifications` for source-free in-app status history;
 - `GET /api/runs/{run_id}` for a durable trace manifest and ordered event stream.
 
 Each HTTP request receives its own run ID. Named application functions record bounded inputs and outputs, causal spans, artifact hashes, failures, and terminal status. Binary inputs are represented by type, byte size, and SHA-256; credentials are excluded from traces.
@@ -99,5 +107,13 @@ model, reason, incremental estimate, Episode projection, and book projection. Th
 ceilings are US$1/Episode and US$25/book; crossing either requires an explicit per-attempt
 override. M4A encoding uses the pinned `imageio-ffmpeg` runtime and verifies AAC-LC before
 publication.
+
+Delivery requires an existing canonical absolute directory that is explicitly approved in the
+browser. It rejects symlink destinations and different-byte filename conflicts, copies through a
+temporary file and atomic rename, verifies SHA-256, and leaves every local Episode artifact
+untouched. Repeating the same delivery is idempotent. A successful copy records that the current
+Listening Session is complete and unlocks the next existing session without starting it. Copy
+success never claims that iPhone Files retained the M4A offline; that remains a separate manual
+acceptance check. In-app notifications are always retained, while macOS presentation is optional.
 
 The learner-authorized book fixture belongs under `test-data/private/`, which is ignored by Git. Do not publish or redistribute it.
