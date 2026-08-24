@@ -132,6 +132,39 @@ PRIVATE_APPLICATION_HTML = """<!doctype html>
       </select>
       <button id="apply-recovery-action" type="button">Apply recovery action</button>
       <p id="recovery-status" role="status" aria-live="polite"></p>
+      <h3>Stage-specific provider route</h3>
+      <label for="text-provider-route">Text route</label>
+      <select id="text-provider-route">
+        <option value="local_llama">Local llama.cpp / Qwen</option>
+        <option value="hosted_codex_subscription">Hosted Codex subscription</option>
+        <option value="paid_openai_text">Paid OpenAI text fallback</option>
+      </select>
+      <label for="speech-provider-route">Speech route</label>
+      <select id="speech-provider-route">
+        <option value="local_kokoro">Local Kokoro / af_heart</option>
+        <option value="hosted_openai_tts">Hosted OpenAI TTS / marin</option>
+      </select>
+      <label for="provider-run-mode">Run mode</label>
+      <select id="provider-run-mode">
+        <option value="contract_test">Offline deterministic contract test</option>
+        <option value="real_evaluation">Explicit real-provider evaluation</option>
+      </select>
+      <label class="check"><input id="operator-action" type="checkbox">
+        I am explicitly starting a real-provider evaluation</label>
+      <button id="generate-provider-episode" type="button">Generate through selected routes</button>
+      <p id="provider-status" role="status" aria-live="polite"></p>
+      <pre id="provider-result" aria-label="Provider generation result">No provider run.</pre>
+      <audio id="provider-audio" controls hidden></audio>
+      <div id="paid-approval" hidden>
+        <h3>Paid provider approval</h3>
+        <pre id="paid-approval-result" aria-label="Paid approval evidence"></pre>
+        <label class="check"><input id="approve-paid-attempt" type="checkbox">
+          Authorize this one exact paid attempt</label>
+        <label class="check"><input id="override-provider-budget" type="checkbox">
+          Explicitly override the displayed Episode/book ceiling</label>
+        <button id="apply-paid-decision" type="button">Apply paid decision</button>
+        <p id="paid-approval-status" role="status" aria-live="polite"></p>
+      </div>
       <button id="refresh-episodes" type="button">Refresh retained Episodes</button>
       <pre id="episode-result" aria-label="Retained Episodes">No retained Episodes loaded.</pre>
     </section>
@@ -168,6 +201,20 @@ PRIVATE_APPLICATION_HTML = """<!doctype html>
     const recoveryActionInput = document.querySelector("#recovery-action");
     const applyRecoveryActionButton = document.querySelector("#apply-recovery-action");
     const recoveryStatus = document.querySelector("#recovery-status");
+    const textProviderRouteInput = document.querySelector("#text-provider-route");
+    const speechProviderRouteInput = document.querySelector("#speech-provider-route");
+    const providerRunModeInput = document.querySelector("#provider-run-mode");
+    const operatorActionInput = document.querySelector("#operator-action");
+    const generateProviderEpisodeButton = document.querySelector("#generate-provider-episode");
+    const providerStatus = document.querySelector("#provider-status");
+    const providerResult = document.querySelector("#provider-result");
+    const providerAudio = document.querySelector("#provider-audio");
+    const paidApproval = document.querySelector("#paid-approval");
+    const paidApprovalResult = document.querySelector("#paid-approval-result");
+    const approvePaidAttemptInput = document.querySelector("#approve-paid-attempt");
+    const overrideProviderBudgetInput = document.querySelector("#override-provider-budget");
+    const applyPaidDecisionButton = document.querySelector("#apply-paid-decision");
+    const paidApprovalStatus = document.querySelector("#paid-approval-status");
     const refreshEpisodesButton = document.querySelector("#refresh-episodes");
     const episodeResult = document.querySelector("#episode-result");
     const episodeAudio = document.querySelector("#episode-audio");
@@ -182,6 +229,7 @@ PRIVATE_APPLICATION_HTML = """<!doctype html>
     let activePlanId = null;
     let activeReviewJobId = null;
     let activeReview = null;
+    let activePaidApprovalId = null;
     let chapterCatalog = [];
 
     /**
@@ -620,6 +668,107 @@ PRIVATE_APPLICATION_HTML = """<!doctype html>
     }
 
     /**
+     * Inputs: none; reads the selected plan/session, fixed text/speech routes, and run consent.
+     * Functionality: starts an offline contract run or explicit real evaluation and displays
+     * complete provider evidence or an exact paid proposal before any metered attempt.
+     * Outputs: Promise<void> after provider, queue, approval, and retained views are refreshed.
+     * Failures: reports transport/domain failures and always re-enables the route button.
+     */
+    async function submitProviderGeneration() {
+      if (!activeWorkspaceId || !activePlanId) return;
+      generateProviderEpisodeButton.disabled = true;
+      providerStatus.textContent = "Running selected provider contracts…";
+      try {
+        const response = await fetch(
+          `/api/book-workspaces/${activeWorkspaceId}/provider-episodes`,
+          {
+            method: "POST",
+            headers: {"content-type": "application/json"},
+            body: JSON.stringify({
+              plan_id: activePlanId,
+              session_number: Number(generationSessionInput.value),
+              text_route: textProviderRouteInput.value,
+              speech_route: speechProviderRouteInput.value,
+              run_mode: providerRunModeInput.value,
+              operator_action: operatorActionInput.checked
+            })
+          }
+        );
+        const payload = await response.json();
+        providerResult.textContent = JSON.stringify(summarizeEpisodePayload(payload), null, 2);
+        if (payload.approval) {
+          activePaidApprovalId = payload.approval.approval_id;
+          paidApprovalResult.textContent = JSON.stringify(payload.approval, null, 2);
+          paidApproval.hidden = false;
+          providerStatus.textContent = "Review the exact paid proposal; no paid attempt ran.";
+        } else if (payload.episode) {
+          activePaidApprovalId = null;
+          paidApproval.hidden = true;
+          providerAudio.src = `/api/book-workspaces/${activeWorkspaceId}/episodes/`
+            + `${payload.episode.episode_id}/m4a`;
+          providerAudio.hidden = false;
+          providerStatus.textContent = "Provider-routed AAC-LC/M4A Episode is ready.";
+        } else {
+          providerStatus.textContent = payload.error.message;
+        }
+        await refreshGenerationQueue();
+        await refreshRetainedEpisodes();
+      } catch (error) {
+        providerStatus.textContent = `Provider run failed: ${error.message}`;
+      } finally {
+        generateProviderEpisodeButton.disabled = false;
+      }
+    }
+
+    /**
+     * Inputs: none; reads the active exact approval and explicit approval/override checkboxes.
+     * Functionality: declines or authorizes one metered attempt, then exposes the linked ready
+     * M4A only when the orchestrator reports successful single-use consumption.
+     * Outputs: Promise<void> after approval, queue, Episode, and audio state are refreshed.
+     * Failures: reports domain/transport errors and always re-enables the decision button.
+     */
+    async function submitPaidDecision() {
+      if (!activePaidApprovalId) return;
+      applyPaidDecisionButton.disabled = true;
+      paidApprovalStatus.textContent = "Recording the exact paid decision…";
+      try {
+        const response = await fetch(
+          `/api/provider-approvals/${activePaidApprovalId}/decisions`,
+          {
+            method: "POST",
+            headers: {"content-type": "application/json"},
+            body: JSON.stringify({
+              approve: approvePaidAttemptInput.checked,
+              override_budget: overrideProviderBudgetInput.checked
+            })
+          }
+        );
+        const payload = await response.json();
+        paidApprovalResult.textContent = JSON.stringify(payload.approval || payload.error, null, 2);
+        if (payload.episode) {
+          paidApproval.hidden = true;
+          activePaidApprovalId = null;
+          providerAudio.src = `/api/book-workspaces/${activeWorkspaceId}/episodes/`
+            + `${payload.episode.episode_id}/m4a`;
+          providerAudio.hidden = false;
+          paidApprovalStatus.textContent = "One paid attempt consumed; M4A is ready.";
+        } else if (payload.error) {
+          paidApprovalStatus.textContent = payload.error.message;
+        } else {
+          paidApproval.hidden = true;
+          activePaidApprovalId = null;
+          paidApprovalStatus.textContent = "Paid attempt declined; no Episode was published.";
+        }
+        await refreshGenerationQueue();
+        await refreshRetainedEpisodes();
+      } catch (error) {
+        paidApprovalStatus.textContent = `Paid decision failed: ${error.message}`;
+      } finally {
+        applyPaidDecisionButton.disabled = false;
+      }
+    }
+
+    /**
      * Inputs: none; reads the active paused job, warning, action, and optional correction text.
      * Functionality: submits one exact-version decision, displays a linked continuation or
      * cancellation, and refreshes queue/Episode/audio evidence.
@@ -764,6 +913,8 @@ PRIVATE_APPLICATION_HTML = """<!doctype html>
     reviewWarningInput.addEventListener("change", renderReviewWarning);
     applyReviewDecisionButton.addEventListener("click", submitReviewDecision);
     applyRecoveryActionButton.addEventListener("click", submitGenerationJobAction);
+    generateProviderEpisodeButton.addEventListener("click", submitProviderGeneration);
+    applyPaidDecisionButton.addEventListener("click", submitPaidDecision);
     refreshEpisodesButton.addEventListener("click", refreshGenerationView);
 
     refreshWorkspaces().catch((error) => {

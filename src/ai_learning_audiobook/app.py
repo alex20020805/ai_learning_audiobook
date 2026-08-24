@@ -36,6 +36,12 @@ from ai_learning_audiobook.planning_service import (
     inspect_chapter_catalog,
     read_planning_state,
 )
+from ai_learning_audiobook.provider_service import (
+    ProviderRejected,
+    decide_paid_approval,
+    generate_provider_routed_episode,
+    retained_m4a_path,
+)
 from ai_learning_audiobook.tracing import TraceRun, current_run, read_trace, traced
 from ai_learning_audiobook.web import PRIVATE_APPLICATION_HTML
 
@@ -84,6 +90,28 @@ class GenerationJobActionRequest(BaseModel):
     plan_id: str | None = None
     session_number: int | None = None
     pause_after_stage: str | None = None
+
+
+class ProviderGenerationRequest(BaseModel):
+    """Strict HTTP input for one stage-routed provider Episode evaluation."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    plan_id: str
+    session_number: int
+    text_route: str
+    speech_route: str
+    run_mode: str = "contract_test"
+    operator_action: bool = False
+
+
+class PaidApprovalDecisionRequest(BaseModel):
+    """Strict HTTP input for one exact paid provider approval decision."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    approve: bool
+    override_budget: bool = False
 
 
 def create_app(data_root: Path) -> FastAPI:
@@ -570,6 +598,98 @@ def create_app(data_root: Path) -> FastAPI:
             content={"run_id": current_run().run_id, **outcome},
         )
 
+    @app.post("/api/book-workspaces/{workspace_id}/provider-episodes")
+    @traced
+    async def start_provider_episode_generation(
+        workspace_id: str, provider_request: ProviderGenerationRequest
+    ) -> JSONResponse:
+        """Generate through selected provider routes or pause before separately billed use.
+
+        Inputs:
+            workspace_id: Exact hash-keyed Book Workspace identity.
+            provider_request: Strict plan/session, stage routes, run mode, and operator consent.
+        Functionality:
+            Executes provider-neutral contracts in offline test mode, gates real evaluation on an
+            explicit action, and returns exact paid approval evidence before any metered attempt.
+        Outputs:
+            HTTP 201 ready provider Episode, 409 awaiting approval, or stable rejection.
+        Failures:
+            Converts ProviderRejected into its declared response and propagates unexpected
+            persistence, provider, audio encoding, or trace failures.
+        """
+        try:
+            outcome = generate_provider_routed_episode(
+                data_root,
+                workspace_id,
+                plan_id=provider_request.plan_id,
+                session_number=provider_request.session_number,
+                text_route=provider_request.text_route,
+                speech_route=provider_request.speech_route,
+                run_mode=provider_request.run_mode,
+                operator_action=provider_request.operator_action,
+            )
+        except ProviderRejected as error:
+            current_run().record("validation_completed", outcome="rejected", error_code=error.code)
+            return JSONResponse(
+                status_code=error.status_code,
+                content={
+                    "run_id": current_run().run_id,
+                    "error": {
+                        "code": error.code,
+                        "message": error.message,
+                        "details": error.details,
+                    },
+                },
+            )
+        return JSONResponse(
+            status_code=409 if outcome.get("approval") else 201,
+            content={"run_id": current_run().run_id, **outcome},
+        )
+
+    @app.post("/api/provider-approvals/{approval_id}/decisions")
+    @traced
+    async def decide_provider_approval(
+        approval_id: str, decision_request: PaidApprovalDecisionRequest
+    ) -> JSONResponse:
+        """Decline or authorize one exact separately billed provider attempt.
+
+        Inputs:
+            approval_id: Exact approval UUID returned by a paused provider-routed job.
+            decision_request: Strict approval and explicit budget-override booleans.
+        Functionality:
+            Enforces pending, budget, and one-attempt rules before continuing through a linked
+            provider Generation Job or closing the paused job without paid use.
+        Outputs:
+            HTTP 201 ready paid result, 200 declined state, or stable rejection.
+        Failures:
+            Converts ProviderRejected into its declared response and propagates unexpected
+            persistence, adapter, audio encoding, and trace failures.
+        """
+        try:
+            outcome = decide_paid_approval(
+                data_root,
+                approval_id,
+                approve=decision_request.approve,
+                override_budget=decision_request.override_budget,
+            )
+        except ProviderRejected as error:
+            current_run().record("validation_completed", outcome="rejected", error_code=error.code)
+            return JSONResponse(
+                status_code=error.status_code,
+                content={
+                    "run_id": current_run().run_id,
+                    "error": {
+                        "code": error.code,
+                        "message": error.message,
+                        "details": error.details,
+                    },
+                },
+            )
+        return JSONResponse(
+            status_code=201 if outcome.get("episode") else 200,
+            content={"run_id": current_run().run_id, **outcome},
+        )
+
     @app.get("/api/generation-queue")
     @traced
     async def get_generation_queue() -> JSONResponse:
@@ -685,6 +805,38 @@ def create_app(data_root: Path) -> FastAPI:
                 },
             )
         return FileResponse(path, media_type="audio/wav", filename=f"{episode_id}.wav")
+
+    @app.get("/api/book-workspaces/{workspace_id}/episodes/{episode_id}/m4a")
+    @traced
+    async def get_retained_episode_m4a(workspace_id: str, episode_id: str) -> Response:
+        """Stream the current provider-routed AAC-LC/M4A delivery artifact.
+
+        Inputs:
+            workspace_id: Exact immutable Book Workspace identity.
+            episode_id: Exact retained Episode identity.
+        Functionality:
+            Resolves only the current job's validated fixed-name M4A and delegates range-capable
+            streaming to Starlette without reading binary content into traces.
+        Outputs:
+            FileResponse for the retained M4A or stable local JSON rejection.
+        Failures:
+            Converts ProviderRejected into its declared response and propagates streaming errors.
+        """
+        try:
+            path = retained_m4a_path(data_root, workspace_id, episode_id)
+        except ProviderRejected as error:
+            return JSONResponse(
+                status_code=error.status_code,
+                content={
+                    "run_id": current_run().run_id,
+                    "error": {
+                        "code": error.code,
+                        "message": error.message,
+                        "details": error.details,
+                    },
+                },
+            )
+        return FileResponse(path, media_type="audio/mp4", filename=f"{episode_id}.m4a")
 
     @app.get("/api/runs/{run_id}")
     @traced
