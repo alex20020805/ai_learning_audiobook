@@ -1,6 +1,6 @@
 # AI Learning Audiobook
 
-Tickets 01–05 provide a private, local-first browser surface and Local Orchestrator for
+Tickets 01–06 provide a private, local-first browser surface and Local Orchestrator for
 importing a native-text PDF into an immutable, content-addressed Book Workspace, confirming
 a chapter span, creating a provenance-preserving Source Index, and packing a provisional
 Learning Plan. A confirmed Listening Session can then run through a retained, versioned,
@@ -9,6 +9,8 @@ pause before scripting when human evidence review is required, and immutable dec
 correct, rerun, safely approve, or cancel the exact affected input version.
 Every durable generation stage is content-addressed. Learners can deliberately pause, cancel,
 retry, or supersede jobs without publishing partial or obsolete work.
+Stage-specific provider routes share one validated request/result contract, separately billed
+routes pause for exact one-attempt approval, and provider-routed Episodes include AAC-LC/M4A.
 
 ## Run locally
 
@@ -36,11 +38,15 @@ The implemented API is:
   correction, rerun, safe approval, or cancellation decision;
 - `POST /api/generation-jobs/{job_id}/actions` for checkpoint-safe cancellation, exact-pin
   retry, or terminal-first supersession;
+- `POST /api/book-workspaces/{workspace_id}/provider-episodes` for selected text/speech routes;
+- `POST /api/provider-approvals/{approval_id}/decisions` for one exact paid decision;
 - `GET /api/generation-queue` for the single durable FIFO and active-job evidence;
 - `GET /api/book-workspaces/{workspace_id}/episodes` for retained ready Episodes;
 - `GET /api/book-workspaces/{workspace_id}/episodes/{episode_id}` for complete structured
   script, transcript, Transformation Report, validation, provenance, and cost evidence;
 - `GET /api/book-workspaces/{workspace_id}/episodes/{episode_id}/audio` for retained test WAV;
+- `GET /api/book-workspaces/{workspace_id}/episodes/{episode_id}/m4a` for provider-routed
+  AAC-LC/M4A range streaming;
 - `GET /api/runs/{run_id}` for a durable trace manifest and ordered event stream.
 
 Each HTTP request receives its own run ID. Named application functions record bounded inputs and outputs, causal spans, artifact hashes, failures, and terminal status. Binary inputs are represented by type, byte size, and SHA-256; credentials are excluded from traces.
@@ -83,5 +89,15 @@ checkpoint binds source, plan, duration, prompt, schema, provider policy, prior 
 artifact hashes. Exact ready retries reuse the complete chain without repeating synthesis;
 incompatible pending work becomes `stale`. Cancelled, failed, stale, and superseded work keeps
 its checkpoints, errors, costs, causal history, and retained-not-published dispositions.
+
+Provider contract mode is deterministic and offline. It exercises the selected
+`local_llama`/`hosted_codex_subscription`/`paid_openai_text` and
+`local_kokoro`/`hosted_openai_tts` contracts without calling a network. Real evaluation requires
+an explicit operator checkbox and remains blocked until the exact local runtime/model builds are
+qualified. Metered routes never run without a single-use approval naming job, stage, route,
+model, reason, incremental estimate, Episode projection, and book projection. The default pilot
+ceilings are US$1/Episode and US$25/book; crossing either requires an explicit per-attempt
+override. M4A encoding uses the pinned `imageio-ffmpeg` runtime and verifies AAC-LC before
+publication.
 
 The learner-authorized book fixture belongs under `test-data/private/`, which is ignored by Git. Do not publish or redistribute it.
