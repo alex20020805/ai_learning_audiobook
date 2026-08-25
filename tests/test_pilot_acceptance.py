@@ -632,3 +632,42 @@ async def test_browser_exposes_complete_acceptance_controls_and_strict_routes(
             json={"gold_manifest": [], "runtime_configuration": {}, "unexpected": True},
         )
         assert strict.status_code == 422
+
+
+def test_operator_handoff_explains_how_to_run_and_play_frozen_slices() -> None:
+    """Verify the tracked packet contains an executable and honest playback procedure.
+
+    Inputs:
+        None; reads the repository's tracked three-slice operator handoff.
+    Functionality:
+        Checks startup, exact spans, provider-mode warning, retained M4A playback, reload,
+        blind-run attachment, delivery, and separate offline-device instructions.
+    Outputs:
+        None; passes when every operational trust boundary is present in the packet.
+    Failures:
+        Fails if future documentation changes omit a required run/play step or overclaim a fixture.
+    """
+    packet_path = (
+        Path(__file__).parents[1]
+        / ".scratch"
+        / "pilot-implementation"
+        / "acceptance"
+        / "three-slice-packet.md"
+    )
+    handoff = packet_path.read_text(encoding="utf-8")
+    required_instructions = (
+        "## Run and play a frozen slice",
+        "AI_AUDIOBOOK_DATA_ROOT=work/pilot-acceptance",
+        "--host 127.0.0.1 --port 8765",
+        "| A | 4. Evaluate AI Systems | 393 | 409 |",
+        "| B | 3. Evaluation Methodology | 240 | 252 |",
+        "| C | 3. Evaluation Methodology | 252 | 266 |",
+        "Explicit real-provider evaluation",
+        "tone-marker fixture—not narration",
+        "/api/book-workspaces/<workspace_id>/episodes/<episode_id>/m4a",
+        "Refreshing or reopening the browser",
+        "two independently traced attempts per label",
+        "disable Wi-Fi and cellular networking",
+    )
+    for instruction in required_instructions:
+        assert instruction in handoff
