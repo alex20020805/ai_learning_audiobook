@@ -186,6 +186,34 @@ PRIVATE_APPLICATION_HTML = """<!doctype html>
       <button id="refresh-episodes" type="button">Refresh retained Episodes</button>
       <pre id="episode-result" aria-label="Retained Episodes">No retained Episodes loaded.</pre>
     </section>
+    <section id="evaluation" class="planning">
+      <h2>Three-slice pilot acceptance</h2>
+      <p>Freeze hash-only gold evidence, retain reproducible runs, lock blinded ratings before
+        reveal, and record the learner’s separate endurance and offline iPhone checks.</p>
+      <label for="evaluation-packet-id">Evaluation packet ID</label>
+      <input id="evaluation-packet-id" type="text" placeholder="Created after packet freeze">
+      <label for="gold-manifest">Gold manifest JSON (slices A, B, and C)</label>
+      <textarea id="gold-manifest" rows="5" placeholder='[{"slice_id":"A", ...}]'></textarea>
+      <label for="runtime-configuration">Pinned runtime configuration JSON</label>
+      <textarea id="runtime-configuration" rows="4"
+        placeholder='{"local_text":"...", "hosted_text":"...", ...}'></textarea>
+      <button id="freeze-evaluation-packet" type="button">Freeze evaluation packet</button>
+      <label for="evaluation-run">One evaluation run JSON</label>
+      <textarea id="evaluation-run" rows="5"
+        placeholder='{"slice_id":"A", "stage":"pipeline", ...}'></textarea>
+      <button id="submit-evaluation-run" type="button">Retain evaluation run</button>
+      <label for="blind-ratings">Complete blinded ratings and routing JSON</label>
+      <textarea id="blind-ratings" rows="5"
+        placeholder='{"ratings":[...], "routing_rule":{"text":"Text A", ...}}'></textarea>
+      <button id="lock-blind-ratings" type="button">Lock ratings and reveal routes</button>
+      <label for="manual-acceptance">Learner endurance and offline iPhone JSON</label>
+      <textarea id="manual-acceptance" rows="5"
+        placeholder='{"confirmed_by":"learner", "endurance":{...}, ...}'></textarea>
+      <button id="record-manual-acceptance" type="button">Record manual acceptance</button>
+      <button id="inspect-evaluation-decision" type="button">Inspect decision and blockers</button>
+      <p id="evaluation-status" role="status" aria-live="polite"></p>
+      <pre id="evaluation-result" aria-label="Pilot acceptance evidence">No packet selected.</pre>
+    </section>
   </main>
   <script>
     const fileInput = document.querySelector("#source-document");
@@ -254,6 +282,21 @@ PRIVATE_APPLICATION_HTML = """<!doctype html>
     const correctionTextInput = document.querySelector("#correction-text");
     const applyReviewDecisionButton = document.querySelector("#apply-review-decision");
     const reviewStatus = document.querySelector("#review-status");
+    const evaluationPacketIdInput = document.querySelector("#evaluation-packet-id");
+    const goldManifestInput = document.querySelector("#gold-manifest");
+    const runtimeConfigurationInput = document.querySelector("#runtime-configuration");
+    const freezeEvaluationPacketButton = document.querySelector("#freeze-evaluation-packet");
+    const evaluationRunInput = document.querySelector("#evaluation-run");
+    const submitEvaluationRunButton = document.querySelector("#submit-evaluation-run");
+    const blindRatingsInput = document.querySelector("#blind-ratings");
+    const lockBlindRatingsButton = document.querySelector("#lock-blind-ratings");
+    const manualAcceptanceInput = document.querySelector("#manual-acceptance");
+    const recordManualAcceptanceButton = document.querySelector("#record-manual-acceptance");
+    const inspectEvaluationDecisionButton = document.querySelector(
+      "#inspect-evaluation-decision"
+    );
+    const evaluationStatus = document.querySelector("#evaluation-status");
+    const evaluationResult = document.querySelector("#evaluation-result");
     let activeWorkspaceId = null;
     let activePlanId = null;
     let activeReviewJobId = null;
@@ -1017,6 +1060,102 @@ PRIVATE_APPLICATION_HTML = """<!doctype html>
       }
     }
 
+    /**
+     * Inputs: field, one evaluation textarea containing a required JSON value.
+     * Functionality: parses operator evidence locally and rejects empty input before transport.
+     * Outputs: the parsed JSON array or object supplied by the operator.
+     * Failures: throws a SyntaxError for empty or malformed JSON so no partial request is sent.
+     */
+    function parseEvaluationJson(field) {
+      if (!field.value.trim()) throw new SyntaxError("Required evaluation JSON is empty.");
+      return JSON.parse(field.value);
+    }
+
+    /**
+     * Inputs: action, one of freeze, run, ratings, or manual; reads matching visible controls.
+     * Functionality: builds the exact acceptance endpoint/request, submits retained evidence,
+     * stores a newly frozen packet ID, and renders the complete bounded server response.
+     * Outputs: Promise<void> after the packet result and learner-readable status are updated.
+     * Failures: catches malformed JSON, missing workspace/packet identity, and HTTP failures.
+     */
+    async function submitEvaluationAction(action) {
+      const buttons = {
+        freeze: freezeEvaluationPacketButton,
+        run: submitEvaluationRunButton,
+        ratings: lockBlindRatingsButton,
+        manual: recordManualAcceptanceButton
+      };
+      const button = buttons[action];
+      button.disabled = true;
+      evaluationStatus.textContent = `Submitting ${action} evidence…`;
+      try {
+        let endpoint;
+        let body;
+        if (action === "freeze") {
+          if (!activeWorkspaceId) throw new Error("Inspect a Book Workspace first.");
+          endpoint = `/api/book-workspaces/${activeWorkspaceId}/evaluation-packets`;
+          body = {
+            gold_manifest: parseEvaluationJson(goldManifestInput),
+            runtime_configuration: parseEvaluationJson(runtimeConfigurationInput)
+          };
+        } else {
+          const packetId = evaluationPacketIdInput.value.trim();
+          if (!packetId) throw new Error("Enter an evaluation packet ID first.");
+          const suffix = {run: "runs", ratings: "ratings/lock", manual: "manual-acceptance"};
+          const fields = {
+            run: evaluationRunInput,
+            ratings: blindRatingsInput,
+            manual: manualAcceptanceInput
+          };
+          endpoint = `/api/evaluation-packets/${packetId}/${suffix[action]}`;
+          body = parseEvaluationJson(fields[action]);
+        }
+        const response = await fetch(endpoint, {
+          method: "POST",
+          headers: {"content-type": "application/json"},
+          body: JSON.stringify(body)
+        });
+        const payload = await response.json();
+        evaluationResult.textContent = JSON.stringify(payload, null, 2);
+        if (payload.packet?.packet_id) evaluationPacketIdInput.value = payload.packet.packet_id;
+        evaluationStatus.textContent = response.ok
+          ? `${action} evidence retained.`
+          : payload.error.message;
+      } catch (error) {
+        evaluationStatus.textContent = `Evaluation ${action} failed: ${error.message}`;
+      } finally {
+        button.disabled = false;
+      }
+    }
+
+    /**
+     * Inputs: none; reads the visible exact evaluation packet UUID.
+     * Functionality: requests a fresh non-averaged decision with blockers, costs, hashes, and
+     * human-check state while preserving blinded identities until ratings have locked.
+     * Outputs: Promise<void> after decision evidence and terminal/incomplete status are shown.
+     * Failures: catches missing packet identity, transport errors, and malformed responses.
+     */
+    async function inspectEvaluationDecision() {
+      const packetId = evaluationPacketIdInput.value.trim();
+      if (!packetId) {
+        evaluationStatus.textContent = "Enter an evaluation packet ID first.";
+        return;
+      }
+      inspectEvaluationDecisionButton.disabled = true;
+      try {
+        const response = await fetch(`/api/evaluation-packets/${packetId}`);
+        const payload = await response.json();
+        evaluationResult.textContent = JSON.stringify(payload, null, 2);
+        evaluationStatus.textContent = response.ok
+          ? `Decision status: ${payload.decision.status}.`
+          : payload.error.message;
+      } catch (error) {
+        evaluationStatus.textContent = `Decision inspection failed: ${error.message}`;
+      } finally {
+        inspectEvaluationDecisionButton.disabled = false;
+      }
+    }
+
     importButton.addEventListener("click", async () => {
       const file = fileInput.files[0];
       if (!file) { status.textContent = "Choose a PDF first."; return; }
@@ -1058,6 +1197,17 @@ PRIVATE_APPLICATION_HTML = """<!doctype html>
     inspectCompleteResultButton.addEventListener("click", inspectCompleteEpisode);
     deliverEpisodeButton.addEventListener("click", submitEpisodeDelivery);
     refreshEpisodesButton.addEventListener("click", refreshGenerationView);
+    freezeEvaluationPacketButton.addEventListener(
+      "click", () => submitEvaluationAction("freeze")
+    );
+    submitEvaluationRunButton.addEventListener("click", () => submitEvaluationAction("run"));
+    lockBlindRatingsButton.addEventListener(
+      "click", () => submitEvaluationAction("ratings")
+    );
+    recordManualAcceptanceButton.addEventListener(
+      "click", () => submitEvaluationAction("manual")
+    );
+    inspectEvaluationDecisionButton.addEventListener("click", inspectEvaluationDecision);
 
     refreshWorkspaces().catch((error) => {
       status.textContent = `Could not list prior editions: ${error.message}`;

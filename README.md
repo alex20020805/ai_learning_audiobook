@@ -1,6 +1,6 @@
 # AI Learning Audiobook
 
-Tickets 01–07 provide a private, local-first browser surface and Local Orchestrator for
+Tickets 01–08 provide a private, local-first browser surface and Local Orchestrator for
 importing a native-text PDF into an immutable, content-addressed Book Workspace, confirming
 a chapter span, creating a provenance-preserving Source Index, and packing a provisional
 Learning Plan. A confirmed Listening Session can then run through a retained, versioned,
@@ -13,6 +13,9 @@ Stage-specific provider routes share one validated request/result contract, sepa
 routes pause for exact one-attempt approval, and provider-routed Episodes include AAC-LC/M4A.
 Complete results can be inspected locally and their M4A alone can be copied to one explicitly
 approved output folder with honest delivery/progress evidence.
+The three-slice acceptance workflow then freezes hash-only gold/runtime evidence, keeps provider
+comparisons blinded until complete ratings lock, applies zero-tolerance gates and cost ceilings,
+and records human endurance and offline iPhone checks separately from machine success.
 
 ## Run locally
 
@@ -55,6 +58,15 @@ The implemented API is:
 - `GET /api/book-workspaces/{workspace_id}/episodes/{episode_id}/result` for transcript/page,
   transformation, validation, provider, cost, trace, M4A, delivery, and progress evidence;
 - `GET /api/notifications` for source-free in-app status history;
+- `POST /api/book-workspaces/{workspace_id}/evaluation-packets` for a frozen three-slice gold and
+  runtime packet with private blind mappings;
+- `GET /api/evaluation-packets/{packet_id}` and `/decision` for public evidence and the current
+  non-averaged decision;
+- `POST /api/evaluation-packets/{packet_id}/runs` for reproducible pipeline/comparison evidence;
+- `POST /api/evaluation-packets/{packet_id}/ratings/lock` for complete blind rating lock, reveal,
+  and accepted stage-specific routing;
+- `POST /api/evaluation-packets/{packet_id}/manual-acceptance` for named endurance and separate
+  network-disabled iPhone Files evidence;
 - `GET /api/runs/{run_id}` for a durable trace manifest and ordered event stream.
 
 Each HTTP request receives its own run ID. Named application functions record bounded inputs and outputs, causal spans, artifact hashes, failures, and terminal status. Binary inputs are represented by type, byte size, and SHA-256; credentials are excluded from traces.
@@ -115,5 +127,14 @@ untouched. Repeating the same delivery is idempotent. A successful copy records 
 Listening Session is complete and unlocks the next existing session without starting it. Copy
 success never claims that iPhone Files retained the M4A offline; that remains a separate manual
 acceptance check. In-app notifications are always retained, while macOS presentation is optional.
+
+Acceptance packets require the exact A/B/C physical spans, a hash for every private rendered gold
+page, reconciled two-pass review, complete runtime/contract pins, one passing nine-gate pipeline run
+per slice, and two identical-input attempts per blind candidate. A critical or major defect cannot
+be submitted without a permanent regression reference and always blocks pass. Ratings must cover
+all twelve slice/stage/candidate combinations before identities are revealed; subsequent run
+mutation is rejected. A copy to the delivery folder never satisfies the separate 15–25-minute
+endurance listen or network-disabled iPhone Files check. See the tracked hash-only operator handoff
+at `.scratch/pilot-implementation/acceptance/three-slice-packet.md`.
 
 The learner-authorized book fixture belongs under `test-data/private/`, which is ignored by Git. Do not publish or redistribute it.

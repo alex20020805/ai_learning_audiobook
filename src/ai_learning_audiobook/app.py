@@ -4,11 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import Body, FastAPI, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from starlette.responses import Response
 
 from ai_learning_audiobook.delivery_service import (
@@ -19,6 +19,15 @@ from ai_learning_audiobook.delivery_service import (
     list_notifications,
     read_complete_episode_result,
     read_delivery_configuration,
+)
+from ai_learning_audiobook.evaluation_service import (
+    EvaluationRejected,
+    evaluation_decision,
+    freeze_evaluation_packet,
+    lock_blind_ratings,
+    public_evaluation_packet,
+    record_manual_acceptance,
+    submit_evaluation_run,
 )
 from ai_learning_audiobook.generation_service import (
     GenerationRejected,
@@ -130,6 +139,76 @@ class DeliveryConfigurationRequest(BaseModel):
 
     destination: str
     notification_mode: str = "in_app"
+
+
+class EvaluationPacketRequest(BaseModel):
+    """Strict HTTP input for freezing the three-slice pilot packet."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    gold_manifest: list[dict[str, Any]]
+    runtime_configuration: dict[str, Any]
+
+
+class EvaluationRunRequest(BaseModel):
+    """Strict HTTP input for one retained pipeline or blind-comparison run."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    slice_id: str
+    stage: str
+    blind_label: str | None = None
+    input_sha256: str
+    metrics: dict[str, Any]
+    gates: dict[str, bool]
+    artifact_ref: str
+    provenance_ref: str
+    trace_ref: str
+    cost_usd: float = 0.0
+    cost_override_ref: str | None = None
+    reviewer_notes: str
+    failures: list[dict[str, Any]] = Field(default_factory=list)
+    verified_regression_case_refs: list[str] = Field(default_factory=list)
+
+
+class BlindRatingsRequest(BaseModel):
+    """Strict HTTP input for locking complete owner ratings and a blinded route rule."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    ratings: list[dict[str, Any]]
+    routing_rule: dict[str, str]
+
+
+class ManualAcceptanceRequest(BaseModel):
+    """Strict HTTP input for learner-only endurance and offline iPhone evidence."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    confirmed_by: str
+    endurance: dict[str, Any]
+    iphone_offline_playback: dict[str, Any]
+
+
+def evaluation_rejection_response(error: EvaluationRejected) -> JSONResponse:
+    """Translate one evaluation-domain rejection into its stable traced HTTP envelope.
+
+    Inputs:
+        error: EvaluationRejected carrying public code, message, details, and status.
+    Functionality:
+        Adds the active request correlation identifier without exposing private evidence.
+    Outputs:
+        JSONResponse matching the application's other stable domain-error contracts.
+    Failures:
+        Raises when invoked outside an active trace or when response serialization fails.
+    """
+    return JSONResponse(
+        status_code=error.status_code,
+        content={
+            "run_id": current_run().run_id,
+            "error": {"code": error.code, "message": error.message, "details": error.details},
+        },
+    )
 
 
 def create_app(data_root: Path) -> FastAPI:
@@ -1069,6 +1148,160 @@ def create_app(data_root: Path) -> FastAPI:
                 },
             )
         return FileResponse(path, media_type="audio/mp4", filename=f"{episode_id}.m4a")
+
+    @app.post("/api/book-workspaces/{workspace_id}/evaluation-packets")
+    @traced
+    async def post_evaluation_packet(
+        workspace_id: str, packet_request: EvaluationPacketRequest
+    ) -> JSONResponse:
+        """Freeze complete gold evidence and runtime pins for the accepted three slices.
+
+        Inputs:
+            workspace_id: Exact immutable reference Book Workspace identity.
+            packet_request: Strict gold-manifest and runtime-configuration evidence.
+        Functionality:
+            Validates all three accepted spans and creates private blind mappings while returning
+            only the frozen public packet definition.
+        Outputs:
+            HTTP 201 packet envelope or stable actionable evaluation rejection.
+        Failures:
+            Converts EvaluationRejected and propagates unexpected persistence failures.
+        """
+        try:
+            packet = freeze_evaluation_packet(
+                data_root,
+                workspace_id,
+                gold_manifest=packet_request.gold_manifest,
+                runtime_configuration=packet_request.runtime_configuration,
+            )
+        except EvaluationRejected as error:
+            return evaluation_rejection_response(error)
+        return JSONResponse(
+            status_code=201, content={"run_id": current_run().run_id, "packet": packet}
+        )
+
+    @app.get("/api/evaluation-packets/{packet_id}")
+    @traced
+    async def get_evaluation_packet(packet_id: str) -> JSONResponse:
+        """Inspect one public packet and current decision without premature identity reveal.
+
+        Inputs:
+            packet_id: Exact evaluation packet UUID.
+        Functionality:
+            Loads hash-based evidence, hides the blind mapping until ratings lock, and recomputes
+            the decision from immutable run, cost, regression, and manual evidence.
+        Outputs:
+            Public packet and decision envelope or stable missing-packet rejection.
+        Failures:
+            Converts EvaluationRejected and propagates corrupted retained JSON.
+        """
+        try:
+            outcome = public_evaluation_packet(data_root, packet_id)
+        except EvaluationRejected as error:
+            return evaluation_rejection_response(error)
+        return JSONResponse(content={"run_id": current_run().run_id, **outcome})
+
+    @app.post("/api/evaluation-packets/{packet_id}/runs")
+    @traced
+    async def post_evaluation_run(
+        packet_id: str, run_request: EvaluationRunRequest
+    ) -> JSONResponse:
+        """Retain one reproducible zero-tolerance pipeline or blinded comparison run.
+
+        Inputs:
+            packet_id: Exact frozen evaluation packet UUID.
+            run_request: Strict metrics, gates, hashes, references, costs, notes, and failures.
+        Functionality:
+            Validates stage contracts and permanently registers every critical/major failure as a
+            regression before accepting the run.
+        Outputs:
+            HTTP 201 retained run evidence or stable corrective rejection.
+        Failures:
+            Converts EvaluationRejected and propagates unexpected persistence failures.
+        """
+        try:
+            run = submit_evaluation_run(data_root, packet_id, run_request.model_dump(mode="json"))
+        except EvaluationRejected as error:
+            return evaluation_rejection_response(error)
+        return JSONResponse(
+            status_code=201, content={"run_id": current_run().run_id, "evaluation_run": run}
+        )
+
+    @app.post("/api/evaluation-packets/{packet_id}/ratings/lock")
+    @traced
+    async def post_blind_ratings_lock(
+        packet_id: str, ratings_request: BlindRatingsRequest
+    ) -> JSONResponse:
+        """Lock all blinded ratings and accepted routing before revealing provider identities.
+
+        Inputs:
+            packet_id: Exact frozen evaluation packet UUID.
+            ratings_request: Complete per-slice ratings and blinded text/speech routing rule.
+        Functionality:
+            Rejects duplicates or omissions, persists scores/notes, then reveals the private map
+            and resolves the accepted stage-specific routes exactly once.
+        Outputs:
+            Locked ratings, reveal, and selected routes or stable corrective rejection.
+        Failures:
+            Converts EvaluationRejected and propagates private mapping corruption.
+        """
+        try:
+            result = lock_blind_ratings(
+                data_root,
+                packet_id,
+                ratings_request.ratings,
+                ratings_request.routing_rule,
+            )
+        except EvaluationRejected as error:
+            return evaluation_rejection_response(error)
+        return JSONResponse(content={"run_id": current_run().run_id, **result})
+
+    @app.post("/api/evaluation-packets/{packet_id}/manual-acceptance")
+    @traced
+    async def post_manual_acceptance(
+        packet_id: str, acceptance_request: ManualAcceptanceRequest
+    ) -> JSONResponse:
+        """Record the learner-performed endurance listen and separate offline iPhone check.
+
+        Inputs:
+            packet_id: Exact frozen evaluation packet UUID.
+            acceptance_request: Named learner, listen defects/notes, and offline Files evidence.
+        Functionality:
+            Requires a 15–25-minute accepted listen and playback from Files with networking off;
+            never infers either human observation from a successful delivery copy.
+        Outputs:
+            Retained manual acceptance evidence or stable incomplete-check rejection.
+        Failures:
+            Converts EvaluationRejected and propagates unexpected persistence failures.
+        """
+        try:
+            result = record_manual_acceptance(
+                data_root, packet_id, acceptance_request.model_dump(mode="json")
+            )
+        except EvaluationRejected as error:
+            return evaluation_rejection_response(error)
+        return JSONResponse(content={"run_id": current_run().run_id, "manual_acceptance": result})
+
+    @app.get("/api/evaluation-packets/{packet_id}/decision")
+    @traced
+    async def get_evaluation_decision(packet_id: str) -> JSONResponse:
+        """Recompute the non-averaged pilot decision from all retained packet evidence.
+
+        Inputs:
+            packet_id: Exact frozen evaluation packet UUID.
+        Functionality:
+            Evaluates run repetition, identical inputs, trust gates, severe failures, costs,
+            ratings, and manual checks without allowing good scores to mask one severe defect.
+        Outputs:
+            Reproducible decision matrix with status, blockers, costs, and evidence hashes.
+        Failures:
+            Converts EvaluationRejected and propagates corrupted retained JSON.
+        """
+        try:
+            decision = evaluation_decision(data_root, packet_id)
+        except EvaluationRejected as error:
+            return evaluation_rejection_response(error)
+        return JSONResponse(content={"run_id": current_run().run_id, "decision": decision})
 
     @app.get("/api/runs/{run_id}")
     @traced
