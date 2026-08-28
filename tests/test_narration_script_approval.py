@@ -8,6 +8,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from test_episode_generation import create_confirmed_generation_plan
 
+import ai_learning_audiobook.narration_service as narration_service
 from ai_learning_audiobook.app import create_app
 from ai_learning_audiobook.narration_service import (
     DEFAULT_LLAMA_MODEL_SHA256,
@@ -393,8 +394,9 @@ async def test_unqualified_runtime_failure_is_retained_without_source_text_in_tr
         del request
         raise NarrationRejected(
             "local_text_runtime_unqualified",
-            "The running local text runtime does not match the pilot pin.",
+            "The running local text runtime leaked-sensitive-provider-text.",
             status_code=409,
+            details={"provider_output": "faithful source evidence remains complete"},
         )
 
     app = create_app(tmp_path, narration_text_runner=unqualified_runtime)
@@ -430,6 +432,8 @@ async def test_unqualified_runtime_failure_is_retained_without_source_text_in_tr
     assert failed_attempt["actual_cost_usd"] == 0
     assert failed_attempt["validation_attempts"] == 0
     assert failed_attempt["output_sha256"]
+    assert "leaked-sensitive-provider-text" not in json.dumps(failed_attempt)
+    assert "faithful source evidence remains complete" not in json.dumps(failed_attempt)
     trace_text = json.dumps(trace.json())
     assert "faithful source evidence remains complete" not in trace_text
     assert '"type": "private_content"' in trace_text
@@ -612,6 +616,7 @@ def test_local_qwen_launcher_qualifies_cli_version_before_model_bytes(tmp_path: 
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
     runtime = fake_bin / "llama-server"
+    shasum = fake_bin / "shasum"
     model = tmp_path / "Qwen3.5-9B-Q6_K.gguf"
     model.write_bytes(b"not-the-pinned-model")
     launcher = Path(__file__).parents[1] / "scripts" / "start_local_qwen.sh"
@@ -620,8 +625,22 @@ def test_local_qwen_launcher_qualifies_cli_version_before_model_bytes(tmp_path: 
         "PATH": f"{fake_bin}:/usr/bin:/bin",
         "AI_AUDIOBOOK_LLAMA_API_KEY": "test-private-key",
     }
-    runtime.write_text("#!/bin/sh\nprintf 'version: 10090 (7347430f4)\\n'\n", encoding="utf-8")
+    runtime.write_text(
+        "#!/bin/sh\n"
+        "if [ \"$1\" = \"--version\" ]; then\n"
+        "  printf 'version: 10090 (7347430f4)\\n'\n"
+        "else\n"
+        "  printf '%s\\n' \"$@\"\n"
+        "fi\n",
+        encoding="utf-8",
+    )
     runtime.chmod(0o700)
+    shasum.write_text(
+        "#!/bin/sh\n"
+        f"printf '{DEFAULT_LLAMA_MODEL_SHA256}  %s\\n' \"$3\"\n",
+        encoding="utf-8",
+    )
+    shasum.chmod(0o700)
     accepted_build = subprocess.run(
         [str(launcher), str(model)],
         check=False,
@@ -638,7 +657,158 @@ def test_local_qwen_launcher_qualifies_cli_version_before_model_bytes(tmp_path: 
         env=environment,
     )
 
-    assert accepted_build.returncode == 2
-    assert "model bytes do not match" in accepted_build.stderr
+    assert accepted_build.returncode == 0
+    assert "--api-key\ntest-private-key" in accepted_build.stdout
     assert rejected_build.returncode == 2
     assert "does not match pinned version: 10090 (7347430f4)" in rejected_build.stderr
+
+
+@pytest.mark.asyncio
+async def test_local_adapter_batches_large_source_and_retains_later_truncation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exercise the output-budget regression through HTTP with a fake loopback runtime."""
+    model_path = tmp_path / "Qwen3.5-9B-Q6_K.gguf"
+    model_path.write_bytes(b"qualified-by-isolated-hash-seam")
+    completion_calls = 0
+
+    def fake_loopback(
+        base_url: str,
+        path: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        api_key: str,
+    ) -> Any:
+        """Return qualified metadata, then truncate the second structured-output batch.
+
+        Inputs:
+            base_url: Loopback origin already validated by the production adapter.
+            path: Fixed llama.cpp resource requested by the adapter.
+            payload: Optional chat-completion request with one bounded source batch.
+            api_key: Private loopback credential required before any request.
+        Functionality:
+            Simulates qualified health/props and a later output-budget exhaustion.
+        Outputs:
+            llama.cpp-shaped JSON evidence for the selected endpoint.
+        Failures:
+            Raises AssertionError if the adapter violates its fixed loopback contract.
+        """
+        del base_url
+        assert api_key == "test-private-key"
+        if path == "/health":
+            return {"status": "ok"}
+        if path == "/props":
+            return {
+                "build_info": "b10090-7347430f4",
+                "model_path": str(model_path),
+            }
+        assert path == "/v1/chat/completions"
+        assert payload is not None
+        nonlocal completion_calls
+        completion_calls += 1
+        batch = json.loads(payload["messages"][1]["content"])
+        return {
+            "model": "Qwen3.5-9B-Q6_K.gguf",
+            "choices": [
+                {
+                    "finish_reason": "length" if completion_calls == 2 else "stop",
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "segments": [
+                                    {"node_id": segment["node_id"], "replacements": []}
+                                    for segment in batch
+                                ]
+                            }
+                        )
+                    },
+                }
+            ],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20},
+        }
+
+    monkeypatch.setenv("AI_AUDIOBOOK_LLAMA_API_KEY", "test-private-key")
+    monkeypatch.setattr(narration_service, "_loopback_json", fake_loopback)
+    monkeypatch.setattr(
+        narration_service,
+        "_model_file_sha256",
+        lambda path_value, size, modified_ns: DEFAULT_LLAMA_MODEL_SHA256,
+    )
+    app = create_app(tmp_path)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        workspace_id, _, plan = await create_confirmed_generation_plan(client)
+        episode = await client.post(
+            f"/api/book-workspaces/{workspace_id}/episodes",
+            json={"plan_id": plan["plan_id"], "session_number": 1},
+        )
+        generated = await client.post(
+            f"/api/book-workspaces/{workspace_id}/narration-candidates",
+            json={
+                "episode_id": episode.json()["episode"]["episode_id"],
+                "text_route": "local_llama",
+                "run_mode": "real_evaluation",
+                "operator_action": True,
+            },
+        )
+        candidate_id = generated.json()["error"]["details"]["candidate_id"]
+        retained = await client.get(
+            f"/api/book-workspaces/{workspace_id}/narration-candidates/{candidate_id}"
+        )
+
+    assert completion_calls == 2
+    assert generated.status_code == 409
+    assert generated.json()["error"]["code"] == "local_text_output_truncated"
+    assert retained.json()["candidate"]["status"] == "rejected"
+    assert retained.json()["candidate"]["provider_attempt"]["validation_attempts"] == 0
+
+
+@pytest.mark.asyncio
+async def test_approved_script_digest_is_rechecked_on_reload_and_replay(tmp_path: Path) -> None:
+    """Reject changed frozen-script bytes before display or downstream reuse."""
+    app = create_app(tmp_path, narration_text_runner=successful_local_text_runtime)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        workspace_id, _, plan = await create_confirmed_generation_plan(client)
+        episode = await client.post(
+            f"/api/book-workspaces/{workspace_id}/episodes",
+            json={"plan_id": plan["plan_id"], "session_number": 1},
+        )
+        generated = await client.post(
+            f"/api/book-workspaces/{workspace_id}/narration-candidates",
+            json={
+                "episode_id": episode.json()["episode"]["episode_id"],
+                "text_route": "local_llama",
+                "run_mode": "real_evaluation",
+                "operator_action": True,
+            },
+        )
+        candidate_id = generated.json()["candidate"]["candidate_id"]
+        approval = await client.post(
+            f"/api/narration-candidates/{candidate_id}/decisions",
+            json={"approve": True, "supersede": False},
+        )
+        active_path = (
+            tmp_path / "book-workspaces" / workspace_id / "narration" / "approved-script.json"
+        )
+        active_path.write_bytes(active_path.read_bytes() + b"\n")
+        active = await client.get(
+            f"/api/book-workspaces/{workspace_id}/approved-narration-script"
+        )
+        candidate_path = (
+            tmp_path
+            / "book-workspaces"
+            / workspace_id
+            / "narration-candidates"
+            / candidate_id
+            / "approved-script.json"
+        )
+        candidate_path.write_bytes(candidate_path.read_bytes() + b"\n")
+        replay = await client.post(
+            f"/api/narration-candidates/{candidate_id}/decisions",
+            json={"approve": True, "supersede": False},
+        )
+
+    assert approval.status_code == 200
+    assert active.status_code == 409
+    assert active.json()["error"]["code"] == "approved_narration_script_integrity_failed"
+    assert replay.status_code == 409
+    assert replay.json()["error"]["code"] == "approved_narration_script_integrity_failed"

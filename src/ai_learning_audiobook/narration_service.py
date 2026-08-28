@@ -862,9 +862,30 @@ def _provider_attempt_evidence(
     Failures:
         Propagates invalid artifact-reference failures.
     """
-    attempt = {key: value for key, value in result.items() if key != "validated_output"}
+    public_fields = {
+        "provider_kind",
+        "requested_model",
+        "reported_model",
+        "runtime_version",
+        "model_sha256",
+        "started_at",
+        "finished_at",
+        "latency_ms",
+        "settings",
+        "usage",
+        "actual_cost_usd",
+        "network_used",
+        "loopback_used",
+        "validation_attempts",
+    }
+    attempt = {key: result.get(key) for key in public_fields}
     output = result.get("validated_output", {})
     segments = output.get("segments", []) if isinstance(output, dict) else []
+    warnings = result.get("warnings", [])
+    warning_hashes = [
+        hashlib.sha256(str(warning).encode("utf-8")).hexdigest()
+        for warning in (warnings[:10] if isinstance(warnings, list) else [])
+    ]
     attempt.update(
         {
             "input_sha256": request["input_sha256"],
@@ -878,6 +899,8 @@ def _provider_attempt_evidence(
             "redacted_evidence": {
                 "segment_count": len(segments) if isinstance(segments, list) else 0,
                 "error_code": cast(dict[str, Any], result.get("error", {})).get("code"),
+                "warning_count": len(warnings) if isinstance(warnings, list) else 0,
+                "warning_sha256": warning_hashes,
             },
         }
     )
@@ -1329,6 +1352,45 @@ def _validate_candidate_integrity(
         )
 
 
+def _read_verified_approved_artifact(
+    path: Path, decision: dict[str, Any]
+) -> dict[str, Any]:
+    """Read one frozen approved script only when its decision-bound digest still matches.
+
+    Inputs:
+        path: Candidate-specific or current approved-script artifact path.
+        decision: Immutable learner decision containing the approved artifact digest.
+    Functionality:
+        Rehashes the exact serialized bytes before decoding the approved script.
+    Outputs:
+        Verified approved-script mapping.
+    Failures:
+        Raises NarrationRejected when the file is absent, changed, corrupt, or unbound.
+    """
+    expected_sha = decision.get("approved_artifact_sha256")
+    try:
+        content = path.read_bytes()
+        actual_sha = hashlib.sha256(content).hexdigest()
+        approved = json.loads(content)
+    except (OSError, json.JSONDecodeError) as error:
+        raise NarrationRejected(
+            "approved_narration_script_integrity_failed",
+            "The frozen approved narration script is missing or corrupt.",
+            status_code=409,
+        ) from error
+    if (
+        not isinstance(expected_sha, str)
+        or actual_sha != expected_sha
+        or not isinstance(approved, dict)
+    ):
+        raise NarrationRejected(
+            "approved_narration_script_integrity_failed",
+            "The frozen approved narration script no longer matches its learner decision.",
+            status_code=409,
+        )
+    return cast(dict[str, Any], approved)
+
+
 @traced
 def decide_narration_candidate(
     data_root: Path, candidate_id: str, *, approve: bool, supersede: bool
@@ -1370,16 +1432,7 @@ def decide_narration_candidate(
         approved = None
         if decision["status"] == "approved":
             candidate_approved_path = candidate_path.parent / "approved-script.json"
-            if not candidate_approved_path.is_file():
-                raise NarrationRejected(
-                    "narration_candidate_integrity_failed",
-                    "The immutable approved script artifact is missing.",
-                    status_code=409,
-                )
-            approved = cast(
-                dict[str, Any],
-                json.loads(candidate_approved_path.read_text(encoding="utf-8")),
-            )
+            approved = _read_verified_approved_artifact(candidate_approved_path, decision)
         return {"candidate": candidate, "decision": decision, "approved_script": approved}
     workspace_root = data_root / "book-workspaces" / str(candidate["workspace_id"])
     approved_path = workspace_root / "narration" / "approved-script.json"
@@ -1480,4 +1533,19 @@ def read_approved_narration_script(data_root: Path, workspace_id: str) -> dict[s
             "Approve a narration candidate before starting Speech Synthesis.",
             status_code=404,
         )
-    return cast(dict[str, Any], json.loads(path.read_text(encoding="utf-8")))
+    try:
+        pointer = cast(dict[str, Any], json.loads(path.read_text(encoding="utf-8")))
+        candidate, candidate_path = _locate_candidate(data_root, str(pointer["candidate_id"]))
+        if candidate["workspace_id"] != workspace_id:
+            raise KeyError("workspace mismatch")
+        decision_path = candidate_path.parent / "decision.json"
+        decision = cast(
+            dict[str, Any], json.loads(decision_path.read_text(encoding="utf-8"))
+        )
+    except (KeyError, OSError, json.JSONDecodeError) as error:
+        raise NarrationRejected(
+            "approved_narration_script_integrity_failed",
+            "The frozen approved narration script has incomplete decision evidence.",
+            status_code=409,
+        ) from error
+    return _read_verified_approved_artifact(path, decision)

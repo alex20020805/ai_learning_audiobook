@@ -23,7 +23,15 @@ _secret_keys = frozenset(
     {"authorization", "cookie", "password", "secret", "token", "api_key", "api-key"}
 )
 _private_content_keys = frozenset(
-    {"source_text", "spoken_text", "correction_text"}
+    {
+        "source_text",
+        "spoken_text",
+        "correction_text",
+        "validated_output",
+        "provider_output",
+        "error",
+        "warnings",
+    }
 )
 TRACE_SCHEMA_VERSION = "1"
 SOFTWARE_VERSION = "0.1.0"

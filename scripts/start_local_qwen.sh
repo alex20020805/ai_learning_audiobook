@@ -36,5 +36,6 @@ exec "$runtime" \
   --port 8080 \
   --cors-origins localhost \
   --no-webui \
+  --api-key "$AI_AUDIOBOOK_LLAMA_API_KEY" \
   -c 8192 \
   -ngl 99
