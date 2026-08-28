@@ -132,6 +132,32 @@ PRIVATE_APPLICATION_HTML = """<!doctype html>
       </select>
       <button id="apply-recovery-action" type="button">Apply recovery action</button>
       <p id="recovery-status" role="status" aria-live="polite"></p>
+      <h3>Generate and approve narration text</h3>
+      <p>This real-model step creates text only. It uses the validated source-linked script from
+        a Ready Episode and does not invoke Speech Synthesis or alter existing audio.</p>
+      <p>Start the pinned loopback runtime with <code>scripts/start_local_qwen.sh</code> and set
+        the same <code>AI_AUDIOBOOK_LLAMA_API_KEY</code> for this application process.</p>
+      <label for="narration-episode">Ready Episode source</label>
+      <select id="narration-episode"></select>
+      <label class="check"><input id="confirm-real-narration" type="checkbox">
+        I am explicitly sending this source text to the qualified local Qwen runtime</label>
+      <button id="generate-narration-candidate" type="button">
+        Generate local narration candidate</button>
+      <button id="refresh-narration-candidates" type="button">Refresh narration candidates</button>
+      <label for="narration-candidate">Retained narration candidate</label>
+      <select id="narration-candidate"></select>
+      <button id="inspect-narration-candidate" type="button">Inspect source and narration</button>
+      <pre id="narration-result" aria-label="Narration candidate evidence">
+No narration candidate selected.</pre>
+      <label for="narration-decision">Candidate decision</label>
+      <select id="narration-decision">
+        <option value="approve">Approve and freeze for Speech Synthesis</option>
+        <option value="reject">Reject this candidate</option>
+      </select>
+      <label class="check"><input id="supersede-narration" type="checkbox">
+        Explicitly supersede a different currently approved script</label>
+      <button id="apply-narration-decision" type="button">Apply narration decision</button>
+      <p id="narration-status" role="status" aria-live="polite"></p>
       <h3>Stage-specific provider route</h3>
       <label for="text-provider-route">Text route</label>
       <select id="text-provider-route">
@@ -247,6 +273,25 @@ PRIVATE_APPLICATION_HTML = """<!doctype html>
     const recoveryActionInput = document.querySelector("#recovery-action");
     const applyRecoveryActionButton = document.querySelector("#apply-recovery-action");
     const recoveryStatus = document.querySelector("#recovery-status");
+    const narrationEpisodeInput = document.querySelector("#narration-episode");
+    const confirmRealNarrationInput = document.querySelector("#confirm-real-narration");
+    const generateNarrationCandidateButton = document.querySelector(
+      "#generate-narration-candidate"
+    );
+    const refreshNarrationCandidatesButton = document.querySelector(
+      "#refresh-narration-candidates"
+    );
+    const narrationCandidateInput = document.querySelector("#narration-candidate");
+    const inspectNarrationCandidateButton = document.querySelector(
+      "#inspect-narration-candidate"
+    );
+    const narrationResult = document.querySelector("#narration-result");
+    const narrationDecisionInput = document.querySelector("#narration-decision");
+    const supersedeNarrationInput = document.querySelector("#supersede-narration");
+    const applyNarrationDecisionButton = document.querySelector(
+      "#apply-narration-decision"
+    );
+    const narrationStatus = document.querySelector("#narration-status");
     const textProviderRouteInput = document.querySelector("#text-provider-route");
     const speechProviderRouteInput = document.querySelector("#speech-provider-route");
     const providerRunModeInput = document.querySelector("#provider-run-mode");
@@ -302,6 +347,7 @@ PRIVATE_APPLICATION_HTML = """<!doctype html>
     let activeReviewJobId = null;
     let activeReview = null;
     let activePaidApprovalId = null;
+    let activeNarrationCandidateId = null;
     let chapterCatalog = [];
 
     /**
@@ -573,6 +619,7 @@ PRIVATE_APPLICATION_HTML = """<!doctype html>
       }
       await refreshGenerationQueue();
       await refreshRetainedEpisodes();
+      await refreshNarrationCandidates();
       await restorePendingReview();
       await refreshNotifications();
     }
@@ -640,21 +687,178 @@ PRIVATE_APPLICATION_HTML = """<!doctype html>
       const summaries = payload.episodes.map((episode) => summarizeEpisodePayload(episode).episode);
       episodeResult.textContent = JSON.stringify(summaries, null, 2);
       const selectedEpisode = completeEpisodeInput.value;
+      const selectedNarrationEpisode = narrationEpisodeInput.value;
       completeEpisodeInput.replaceChildren();
+      narrationEpisodeInput.replaceChildren();
       for (const episode of [...payload.episodes].reverse()) {
-        completeEpisodeInput.append(new Option(
-          `Session ${episode.session_number} v${episode.current_job_version} — ${episode.status}`,
-          episode.episode_id
-        ));
+        const label = `Session ${episode.session_number} v${episode.current_job_version}`
+          + ` — ${episode.status}`;
+        completeEpisodeInput.append(new Option(label, episode.episode_id));
+        narrationEpisodeInput.append(new Option(label, episode.episode_id));
       }
       if ([...completeEpisodeInput.options].some(
         (option) => option.value === selectedEpisode
       )) completeEpisodeInput.value = selectedEpisode;
+      if ([...narrationEpisodeInput.options].some(
+        (option) => option.value === selectedNarrationEpisode
+      )) narrationEpisodeInput.value = selectedNarrationEpisode;
       const latest = payload.episodes.at(-1);
       if (latest) {
         episodeAudio.src = `/api/book-workspaces/${activeWorkspaceId}/episodes/`
           + `${latest.episode_id}/audio`;
         episodeAudio.hidden = false;
+      }
+    }
+
+    /**
+     * Inputs: none; reads the active workspace and retained narration-candidate collection.
+     * Functionality: restores candidate choices after reload and reports the currently approved
+     * script identity without loading model output until the learner explicitly inspects it.
+     * Outputs: Promise<void> after candidate and approval state are current.
+     * Failures: rejects for unavailable public resources or invalid JSON.
+     */
+    async function refreshNarrationCandidates() {
+      if (!activeWorkspaceId) return;
+      const response = await fetch(
+        `/api/book-workspaces/${activeWorkspaceId}/narration-candidates`
+      );
+      const payload = await response.json();
+      if (!response.ok) throw new Error(payload.error.message);
+      const selected = narrationCandidateInput.value || activeNarrationCandidateId;
+      narrationCandidateInput.replaceChildren();
+      for (const candidate of [...payload.candidates].reverse()) {
+        narrationCandidateInput.append(new Option(
+          `${candidate.created_at} — ${candidate.status}`,
+          candidate.candidate_id
+        ));
+      }
+      if ([...narrationCandidateInput.options].some(
+        (option) => option.value === selected
+      )) narrationCandidateInput.value = selected;
+      activeNarrationCandidateId = narrationCandidateInput.value || null;
+      const approvedResponse = await fetch(
+        `/api/book-workspaces/${activeWorkspaceId}/approved-narration-script`
+      );
+      const approvedPayload = await approvedResponse.json();
+      if (approvedResponse.ok) {
+        narrationStatus.textContent = "Approved script: "
+          + approvedPayload.approved_script.candidate_id;
+      } else if (approvedPayload.error?.code !== "approved_narration_script_not_found") {
+        throw new Error(approvedPayload.error.message);
+      }
+    }
+
+    /**
+     * Inputs: none; reads the selected Ready Episode and explicit local-model confirmation.
+     * Functionality: invokes only the real local text route and renders either a reviewable
+     * source-linked candidate or retained rejection identity; no speech endpoint is called.
+     * Outputs: Promise<void> after candidate, status, and retained choices are refreshed.
+     * Failures: reports transport/domain failures and always re-enables the generation button.
+     */
+    async function submitNarrationCandidate() {
+      if (!activeWorkspaceId || !narrationEpisodeInput.value) {
+        narrationStatus.textContent = "Generate or select a Ready Episode first.";
+        return;
+      }
+      generateNarrationCandidateButton.disabled = true;
+      narrationStatus.textContent = "Running the qualified local text model; no speech will run…";
+      try {
+        const response = await fetch(
+          `/api/book-workspaces/${activeWorkspaceId}/narration-candidates`,
+          {
+            method: "POST",
+            headers: {"content-type": "application/json"},
+            body: JSON.stringify({
+              episode_id: narrationEpisodeInput.value,
+              text_route: "local_llama",
+              run_mode: "real_evaluation",
+              operator_action: confirmRealNarrationInput.checked
+            })
+          }
+        );
+        const payload = await response.json();
+        narrationResult.textContent = JSON.stringify(payload.candidate || payload.error, null, 2);
+        activeNarrationCandidateId = payload.candidate?.candidate_id
+          || payload.error?.details?.candidate_id
+          || null;
+        narrationStatus.textContent = response.ok
+          ? "Narration text is ready for source-by-source review; no speech was generated."
+          : payload.error.message;
+        await refreshNarrationCandidates();
+      } catch (error) {
+        narrationStatus.textContent = `Narration generation failed: ${error.message}`;
+      } finally {
+        generateNarrationCandidateButton.disabled = false;
+      }
+    }
+
+    /**
+     * Inputs: none; reads the selected retained narration candidate identity.
+     * Functionality: loads full source, narration, Transformation Report, validation, provider,
+     * decision, and trace evidence only after an explicit inspection action.
+     * Outputs: Promise<void> after the candidate evidence panel is rendered.
+     * Failures: reports missing selection, transport, or domain failures visibly.
+     */
+    async function inspectNarrationCandidate() {
+      activeNarrationCandidateId = narrationCandidateInput.value || null;
+      if (!activeWorkspaceId || !activeNarrationCandidateId) {
+        narrationStatus.textContent = "Choose a retained narration candidate first.";
+        return;
+      }
+      try {
+        const response = await fetch(
+          `/api/book-workspaces/${activeWorkspaceId}/narration-candidates/`
+          + activeNarrationCandidateId
+        );
+        const payload = await response.json();
+        narrationResult.textContent = JSON.stringify(payload, null, 2);
+        narrationStatus.textContent = response.ok
+          ? "Inspect source text, spoken text, page references, transformations, and validation."
+          : payload.error.message;
+      } catch (error) {
+        narrationStatus.textContent = `Narration inspection failed: ${error.message}`;
+      }
+    }
+
+    /**
+     * Inputs: none; reads the selected candidate, approve/reject choice, and supersession consent.
+     * Functionality: records one immutable learner decision and refreshes the frozen-script state;
+     * exact replay is idempotent and a conflicting decision remains visible as a rejection.
+     * Outputs: Promise<void> after decision evidence and candidate status are refreshed.
+     * Failures: reports domain/transport failures and always re-enables the decision button.
+     */
+    async function submitNarrationDecision() {
+      activeNarrationCandidateId = narrationCandidateInput.value || activeNarrationCandidateId;
+      if (!activeNarrationCandidateId) {
+        narrationStatus.textContent = "Choose a retained narration candidate first.";
+        return;
+      }
+      applyNarrationDecisionButton.disabled = true;
+      narrationStatus.textContent = "Recording the immutable narration decision…";
+      try {
+        const response = await fetch(
+          `/api/narration-candidates/${activeNarrationCandidateId}/decisions`,
+          {
+            method: "POST",
+            headers: {"content-type": "application/json"},
+            body: JSON.stringify({
+              approve: narrationDecisionInput.value === "approve",
+              supersede: supersedeNarrationInput.checked
+            })
+          }
+        );
+        const payload = await response.json();
+        narrationResult.textContent = JSON.stringify(payload, null, 2);
+        narrationStatus.textContent = response.ok
+          ? (payload.decision.status === "approved"
+            ? "Narration script frozen for later Speech Synthesis."
+            : "Narration candidate rejected; no script was frozen.")
+          : payload.error.message;
+        await refreshNarrationCandidates();
+      } catch (error) {
+        narrationStatus.textContent = `Narration decision failed: ${error.message}`;
+      } finally {
+        applyNarrationDecisionButton.disabled = false;
       }
     }
 
@@ -797,6 +1001,7 @@ PRIVATE_APPLICATION_HTML = """<!doctype html>
         }
         await refreshGenerationQueue();
         await refreshRetainedEpisodes();
+        await refreshNarrationCandidates();
       } catch (error) {
         providerStatus.textContent = `Provider run failed: ${error.message}`;
       } finally {
@@ -1008,6 +1213,7 @@ PRIVATE_APPLICATION_HTML = """<!doctype html>
       try {
         await refreshGenerationQueue();
         await refreshRetainedEpisodes();
+        await refreshNarrationCandidates();
       } catch (error) {
         generationStatus.textContent = `Refresh failed: ${error.message}`;
       }
@@ -1191,6 +1397,14 @@ PRIVATE_APPLICATION_HTML = """<!doctype html>
     reviewWarningInput.addEventListener("change", renderReviewWarning);
     applyReviewDecisionButton.addEventListener("click", submitReviewDecision);
     applyRecoveryActionButton.addEventListener("click", submitGenerationJobAction);
+    generateNarrationCandidateButton.addEventListener("click", submitNarrationCandidate);
+    refreshNarrationCandidatesButton.addEventListener("click", () => {
+      refreshNarrationCandidates().catch((error) => {
+        narrationStatus.textContent = `Narration refresh failed: ${error.message}`;
+      });
+    });
+    inspectNarrationCandidateButton.addEventListener("click", inspectNarrationCandidate);
+    applyNarrationDecisionButton.addEventListener("click", submitNarrationDecision);
     generateProviderEpisodeButton.addEventListener("click", submitProviderGeneration);
     applyPaidDecisionButton.addEventListener("click", submitPaidDecision);
     approveDeliveryDestinationButton.addEventListener("click", submitDeliveryConfiguration);
