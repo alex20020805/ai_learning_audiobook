@@ -70,45 +70,67 @@ def narration_output_schema() -> dict[str, Any]:
     Failures:
         None.
     """
+    return _replacement_plan_schema()
+
+
+def _replacement_plan_schema(
+    *, node_ids: list[str] | None = None, exact_count: int | None = None
+) -> dict[str, Any]:
+    """Build the one canonical sparse-replacement schema, optionally pinned to a batch.
+
+    Inputs:
+        node_ids: Optional exact source identities allowed in one provider batch.
+        exact_count: Optional exact number of output segments required for that batch.
+    Functionality:
+        Derives portable and runtime-specific schemas from one strict replacement contract.
+    Outputs:
+        JSON Schema mapping with bounded strings, arrays, and no unexpected properties.
+    Failures:
+        None; callers provide already validated node identities and counts.
+    """
+    node_id_schema: dict[str, Any] = {"type": "string", "minLength": 1}
+    segment_array: dict[str, Any] = {
+        "type": "array",
+        "minItems": 1 if exact_count is None else exact_count,
+    }
+    if exact_count is not None:
+        segment_array["maxItems"] = exact_count
+    if node_ids is not None:
+        node_id_schema = {"type": "string", "enum": node_ids}
+    segment_array["items"] = {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["node_id", "replacements"],
+        "properties": {
+            "node_id": node_id_schema,
+            "replacements": {
+                "type": "array",
+                "maxItems": 6,
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["source_text", "spoken_text"],
+                    "properties": {
+                        "source_text": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 120,
+                        },
+                        "spoken_text": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 160,
+                        },
+                    },
+                },
+            },
+        },
+    }
     return {
         "type": "object",
         "additionalProperties": False,
         "required": ["segments"],
-        "properties": {
-            "segments": {
-                "type": "array",
-                "minItems": 1,
-                "items": {
-                    "type": "object",
-                    "additionalProperties": False,
-                    "required": ["node_id", "replacements"],
-                    "properties": {
-                        "node_id": {"type": "string", "minLength": 1},
-                        "replacements": {
-                            "type": "array",
-                            "maxItems": 6,
-                            "items": {
-                                "type": "object",
-                                "additionalProperties": False,
-                                "required": ["source_text", "spoken_text"],
-                                "properties": {
-                                    "source_text": {
-                                        "type": "string",
-                                        "minLength": 1,
-                                        "maxLength": 120,
-                                    },
-                                    "spoken_text": {
-                                        "type": "string",
-                                        "minLength": 1,
-                                        "maxLength": 160,
-                                    },
-                                },
-                            },
-                        },
-                    },
-                },
-            }
-        },
+        "properties": {"segments": segment_array},
     }
 
 
@@ -153,6 +175,18 @@ def build_narration_request(retained: dict[str, Any]) -> dict[str, Any]:
         "prompt_template_version": NARRATION_PROMPT_VERSION,
         "output_schema_version": NARRATION_OUTPUT_SCHEMA_VERSION,
         "output_schema": narration_output_schema(),
+        "runtime_qualification": {
+            "provider_kind": "local_llama",
+            "runtime_version": os.environ.get(
+                "AI_AUDIOBOOK_LLAMA_EXPECTED_BUILD", DEFAULT_LLAMA_BUILD
+            ),
+            "model_name": os.environ.get(
+                "AI_AUDIOBOOK_LLAMA_EXPECTED_MODEL_NAME", DEFAULT_LLAMA_MODEL_NAME
+            ),
+            "model_sha256": os.environ.get(
+                "AI_AUDIOBOOK_LLAMA_EXPECTED_MODEL_SHA256", DEFAULT_LLAMA_MODEL_SHA256
+            ),
+        },
         "settings": {
             "temperature": 0,
             "max_output_tokens": 4096,
@@ -389,50 +423,10 @@ def invoke_local_qwen(request: dict[str, Any]) -> dict[str, Any]:
     started = monotonic()
     for batch in batches:
         source_json = json.dumps(batch, ensure_ascii=False, separators=(",", ":"))
-        batch_schema = {
-            "type": "object",
-            "additionalProperties": False,
-            "required": ["segments"],
-            "properties": {
-                "segments": {
-                    "type": "array",
-                    "minItems": len(batch),
-                    "maxItems": len(batch),
-                    "items": {
-                        "type": "object",
-                        "additionalProperties": False,
-                        "required": ["node_id", "replacements"],
-                        "properties": {
-                            "node_id": {
-                                "type": "string",
-                                "enum": [str(segment["node_id"]) for segment in batch],
-                            },
-                            "replacements": {
-                                "type": "array",
-                                "maxItems": 6,
-                                "items": {
-                                    "type": "object",
-                                    "additionalProperties": False,
-                                    "required": ["source_text", "spoken_text"],
-                                    "properties": {
-                                        "source_text": {
-                                            "type": "string",
-                                            "minLength": 1,
-                                            "maxLength": 120,
-                                        },
-                                        "spoken_text": {
-                                            "type": "string",
-                                            "minLength": 1,
-                                            "maxLength": 160,
-                                        },
-                                    },
-                                },
-                            },
-                        },
-                    },
-                }
-            },
-        }
+        batch_schema = _replacement_plan_schema(
+            node_ids=[str(segment["node_id"]) for segment in batch],
+            exact_count=len(batch),
+        )
         payload = {
             "model": expected_model_name,
             "messages": [
@@ -503,6 +497,7 @@ def invoke_local_qwen(request: dict[str, Any]) -> dict[str, Any]:
         "actual_cost_usd": 0.0,
         "network_used": False,
         "loopback_used": True,
+        "validation_attempts": 1,
         "validated_output": {"segments": output_segments},
         "warnings": [],
     }
@@ -529,19 +524,35 @@ def _token_retention(source: str, spoken: str) -> float:
     return sum(overlap.values()) / len(source_tokens)
 
 
-def validate_narration_result(request: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
-    """Validate real text output and derive source-owned script and Transformation Report data.
+def _speech_characters(value: str) -> str:
+    """Canonicalize wording to alphanumeric characters for reversible speech formatting.
 
     Inputs:
-        request: Exact source-bearing provider request.
-        result: Provider-neutral real-runtime result proposed by the selected adapter.
+        value: Source or proposed spoken phrase.
     Functionality:
-        Requires complete provenance, exact ordered node coverage, non-empty bounded text, high
-        independent source-token retention, local-only zero-cost use, and source-owned references.
+        Case-folds and removes punctuation and spacing without translating content.
     Outputs:
-        Mapping containing the candidate script, report, and explicit validation checks.
+        Comparable alphanumeric character sequence.
     Failures:
-        Raises NarrationRejected when any candidate cannot be safely offered for human approval.
+        None.
+    """
+    return "".join(character for character in value.casefold() if character.isalnum())
+
+
+def _validate_provider_result_contract(
+    request: dict[str, Any], result: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """Enforce the provider-neutral result schema independently of any adapter.
+
+    Inputs:
+        request: Application-owned request containing the pinned runtime qualification.
+        result: Untrusted mapping returned by an injected or production text adapter.
+    Functionality:
+        Checks exact fields, values, types, timestamps, settings, usage, and output envelope.
+    Outputs:
+        Strictly shaped list of proposed narration segments.
+    Failures:
+        Raises NarrationRejected when any schema or provenance value is invalid.
     """
     required = {
         "provider_kind",
@@ -557,22 +568,132 @@ def validate_narration_result(request: dict[str, Any], result: dict[str, Any]) -
         "actual_cost_usd",
         "network_used",
         "loopback_used",
+        "validation_attempts",
         "validated_output",
         "warnings",
     }
-    missing = sorted(required - set(result))
-    output = result.get("validated_output")
-    raw_segments = output.get("segments") if isinstance(output, dict) else None
-    if missing or not isinstance(raw_segments, list):
+    if set(result) != required:
         raise NarrationRejected(
             "invalid_narration_result",
-            "The text runtime result is missing required provenance or structured segments.",
+            "The text runtime result does not match the provider-neutral contract.",
             status_code=409,
-            details={"missing": missing},
+            details={
+                "missing": sorted(required - set(result)),
+                "unexpected": sorted(set(result) - required),
+            },
         )
+    settings = result["settings"]
+    usage = result["usage"]
+    output = result["validated_output"]
+    warnings = result["warnings"]
+    expected_settings = {
+        "temperature",
+        "max_output_tokens",
+        "schema_enforced",
+        "tools_enabled",
+        "thinking_enabled",
+    }
+    batch_settings = {
+        "batching",
+        "batch_count",
+        "max_source_items_per_batch",
+        "max_source_characters_per_batch",
+        "max_output_tokens_per_batch",
+    }
+    qualification = cast(dict[str, Any], request["runtime_qualification"])
+    scalar_contract_valid = (
+        result["provider_kind"] == qualification["provider_kind"]
+        and result["requested_model"] == qualification["model_name"]
+        and result["reported_model"] == qualification["model_name"]
+        and result["runtime_version"] == qualification["runtime_version"]
+        and result["model_sha256"] == qualification["model_sha256"]
+        and isinstance(result["started_at"], str)
+        and isinstance(result["finished_at"], str)
+        and isinstance(result["latency_ms"], (int, float))
+        and not isinstance(result["latency_ms"], bool)
+        and result["latency_ms"] >= 0
+        and result["actual_cost_usd"] == 0.0
+        and result["network_used"] is False
+        and result["loopback_used"] is True
+        and isinstance(result["validation_attempts"], int)
+        and not isinstance(result["validation_attempts"], bool)
+        and result["validation_attempts"] >= 1
+    )
+    settings_valid = (
+        isinstance(settings, dict)
+        and (
+            set(settings) == expected_settings
+            or set(settings) == expected_settings | batch_settings
+        )
+        and settings.get("temperature") == 0
+        and settings.get("max_output_tokens") == 4096
+        and settings.get("schema_enforced") is True
+        and settings.get("tools_enabled") is False
+        and settings.get("thinking_enabled") is False
+    )
+    usage_valid = (
+        isinstance(usage, dict)
+        and set(usage) == {"prompt_tokens", "completion_tokens", "total_tokens"}
+        and all(
+            isinstance(value, int) and not isinstance(value, bool) and value >= 0
+            for value in usage.values()
+        )
+    )
+    envelope_valid = (
+        isinstance(output, dict)
+        and set(output) == {"segments"}
+        and isinstance(output.get("segments"), list)
+        and isinstance(warnings, list)
+        and all(isinstance(warning, str) for warning in warnings)
+    )
+    try:
+        started = datetime.fromisoformat(result["started_at"])
+        finished = datetime.fromisoformat(result["finished_at"])
+        timestamps_valid = (
+            started.tzinfo is not None and finished.tzinfo is not None and finished >= started
+        )
+    except (TypeError, ValueError):
+        timestamps_valid = False
+    if not all(
+        (scalar_contract_valid, settings_valid, usage_valid, envelope_valid, timestamps_valid)
+    ):
+        raise NarrationRejected(
+            "invalid_narration_result",
+            "The text runtime result contains invalid provenance or envelope values.",
+            status_code=409,
+        )
+    return cast(list[dict[str, Any]], output["segments"])
+
+
+def validate_narration_result(request: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
+    """Validate real text output and derive source-owned script and Transformation Report data.
+
+    Inputs:
+        request: Exact source-bearing provider request.
+        result: Provider-neutral real-runtime result proposed by the selected adapter.
+    Functionality:
+        Requires complete provenance, exact ordered node coverage, non-empty bounded text, high
+        independent source-token retention, local-only zero-cost use, and source-owned references.
+    Outputs:
+        Mapping containing the candidate script, report, and explicit validation checks.
+    Failures:
+        Raises NarrationRejected when any candidate cannot be safely offered for human approval.
+    """
+    raw_segments = _validate_provider_result_contract(request, result)
     source_packet = cast(list[dict[str, Any]], request["source_packet"])
     expected_ids = [str(segment["node_id"]) for segment in source_packet]
-    actual_ids = [str(segment.get("node_id", "")) for segment in raw_segments]
+    if any(
+        not isinstance(segment, dict)
+        or set(segment) != {"node_id", "replacements"}
+        or not isinstance(segment.get("node_id"), str)
+        for segment in raw_segments
+    ):
+        raise NarrationRejected(
+            "invalid_narration_result",
+            "A narration output segment does not match the strict portable schema.",
+            status_code=409,
+        )
+    actual_ids = [segment["node_id"] for segment in raw_segments]
     if actual_ids != expected_ids:
         raise NarrationRejected(
             "narration_source_coverage_failed",
@@ -597,15 +718,20 @@ def validate_narration_result(request: dict[str, Any], result: dict[str, Any]) -
         spoken_text = source_text
         applied_replacements: list[dict[str, str]] = []
         for replacement in raw_replacements:
-            if not isinstance(replacement, dict):
+            if (
+                not isinstance(replacement, dict)
+                or set(replacement) != {"source_text", "spoken_text"}
+                or not isinstance(replacement.get("source_text"), str)
+                or not isinstance(replacement.get("spoken_text"), str)
+            ):
                 raise NarrationRejected(
                     "invalid_narration_replacement",
                     "A narration replacement is not a structured exact phrase mapping.",
                     status_code=409,
                     details={"node_id": source["node_id"]},
                 )
-            old = str(replacement.get("source_text", ""))
-            new = str(replacement.get("spoken_text", ""))
+            old = replacement["source_text"]
+            new = replacement["spoken_text"]
             if (
                 not old
                 or not new
@@ -616,6 +742,13 @@ def validate_narration_result(request: dict[str, Any], result: dict[str, Any]) -
                 raise NarrationRejected(
                     "invalid_narration_replacement",
                     "Every proposed phrase must be bounded and occur exactly once in its source.",
+                    status_code=409,
+                    details={"node_id": source["node_id"]},
+                )
+            if _speech_characters(old) != _speech_characters(new):
+                raise NarrationRejected(
+                    "narration_fidelity_failed",
+                    "Faithful Track replacements may change speech formatting but not content.",
                     status_code=409,
                     details={"node_id": source["node_id"]},
                 )
@@ -657,13 +790,18 @@ def validate_narration_result(request: dict[str, Any], result: dict[str, Any]) -
             )
     retention = 0.0 if source_tokens == 0 else retained_tokens / source_tokens
     checks = {
-        "runtime_provenance_complete": not missing
-        and len(str(result["model_sha256"])) == 64,
+        "runtime_provenance_complete": True,
         "source_units_complete_and_ordered": actual_ids == expected_ids,
         "page_references_complete": all(segment["page_references"] for segment in script_segments),
         "source_token_retention_at_least_90_percent": retention >= 0.9,
         "local_only": result["network_used"] is False and result["loopback_used"] is True,
         "zero_paid_usage": float(result["actual_cost_usd"]) == 0.0,
+        "no_new_alphanumeric_content": all(
+            _speech_characters(replacement["source_text"])
+            == _speech_characters(replacement["spoken_text"])
+            for entry in transformations
+            for replacement in entry["replacements"]
+        ),
     }
     if not all(checks.values()):
         raise NarrationRejected(
@@ -696,6 +834,119 @@ def validate_narration_result(request: dict[str, Any], result: dict[str, Any]) -
         "source_token_retention": round(retention, 6),
     }
     return {"script": script, "transformation_report": report, "validation": validation}
+
+
+def _provider_attempt_evidence(
+    data_root: Path,
+    request: dict[str, Any],
+    result: dict[str, Any],
+    request_path: Path,
+    request_sha256: str,
+    result_path: Path,
+    result_sha256: str,
+) -> dict[str, Any]:
+    """Bind bounded provider metadata to exact private request/result artifacts.
+
+    Inputs:
+        data_root: Private application root used to create portable artifact references.
+        request: Exact private provider request.
+        result: Exact retained provider response or controlled failure result.
+        request_path: Durable private request artifact path.
+        request_sha256: Digest of the serialized request artifact.
+        result_path: Durable private result artifact path.
+        result_sha256: Digest of the serialized result artifact.
+    Functionality:
+        Removes full output text and adds hashes, versions, references, and bounded counts.
+    Outputs:
+        Provider-attempt evidence safe to embed in a candidate response.
+    Failures:
+        Propagates invalid artifact-reference failures.
+    """
+    attempt = {key: value for key, value in result.items() if key != "validated_output"}
+    output = result.get("validated_output", {})
+    segments = output.get("segments", []) if isinstance(output, dict) else []
+    attempt.update(
+        {
+            "input_sha256": request["input_sha256"],
+            "output_sha256": stable_json_hash(output),
+            "prompt_template_version": request["prompt_template_version"],
+            "output_schema_version": request["output_schema_version"],
+            "request_artifact_ref": relative_artifact_ref(data_root, request_path),
+            "request_sha256": request_sha256,
+            "result_artifact_ref": relative_artifact_ref(data_root, result_path),
+            "result_sha256": result_sha256,
+            "redacted_evidence": {
+                "segment_count": len(segments) if isinstance(segments, list) else 0,
+                "error_code": cast(dict[str, Any], result.get("error", {})).get("code"),
+            },
+        }
+    )
+    return attempt
+
+
+def _persist_rejected_candidate(
+    data_root: Path,
+    candidate_root: Path,
+    *,
+    candidate_id: str,
+    workspace_id: str,
+    episode_id: str,
+    request: dict[str, Any],
+    attempt: dict[str, Any],
+    error: NarrationRejected,
+) -> None:
+    """Retain one non-approvable attempt with uniform evidence and trace linkage.
+
+    Inputs:
+        data_root: Private local application data root.
+        candidate_root: Fixed directory allocated for the failed candidate.
+        candidate_id: Exact immutable candidate identity.
+        workspace_id: Source Book Workspace identity.
+        episode_id: Source Ready Episode identity.
+        request: Exact source-bearing provider request.
+        attempt: Bounded provider evidence with artifact references and hashes.
+        error: Stable rejection explaining why approval is forbidden.
+    Functionality:
+        Writes one rejected candidate and records its correlated terminal trace event.
+    Outputs:
+        None.
+    Failures:
+        Propagates durable-write or trace failures.
+    """
+    rejected_candidate = {
+        "schema_version": NARRATION_SCHEMA_VERSION,
+        "candidate_id": candidate_id,
+        "workspace_id": workspace_id,
+        "episode_id": episode_id,
+        "status": "rejected",
+        "created_at": narration_now(),
+        "run_id": current_run().run_id,
+        "trace_manifest_ref": f"runs/{current_run().run_id}/manifest.json",
+        "source_script_sha256": request["source_script_sha256"],
+        "script_sha256": None,
+        "script": None,
+        "transformation_report": None,
+        "validation": {
+            "schema_version": NARRATION_SCHEMA_VERSION,
+            "passed": False,
+            "attempts": attempt["validation_attempts"],
+            "error": {"code": error.code, "details": error.details},
+        },
+        "provider_attempt": attempt,
+        "speech_synthesis_attempted": False,
+    }
+    persist_json_artifact(
+        candidate_root / "candidate.json",
+        rejected_candidate,
+        media_type="application/vnd.ai-learning.narration-candidate+json",
+    )
+    current_run().record(
+        "narration_candidate_rejected",
+        candidate_id=candidate_id,
+        workspace_id=workspace_id,
+        episode_id=episode_id,
+        error_code=error.code,
+    )
 
 
 @traced
@@ -758,10 +1009,28 @@ def generate_narration_candidate(
         request,
         media_type="application/vnd.ai-learning.narration-provider-request+json",
     )
+    provider_started_at = narration_now()
+    provider_started = monotonic()
     try:
         result = text_runner(request)
     except NarrationRejected as error:
+        qualification = cast(dict[str, Any], request["runtime_qualification"])
         result = {
+            "provider_kind": qualification["provider_kind"],
+            "requested_model": qualification["model_name"],
+            "reported_model": None,
+            "runtime_version": None,
+            "model_sha256": None,
+            "started_at": provider_started_at,
+            "finished_at": narration_now(),
+            "latency_ms": round((monotonic() - provider_started) * 1000, 3),
+            "settings": request["settings"],
+            "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+            "actual_cost_usd": 0.0,
+            "network_used": False,
+            "loopback_used": True,
+            "validation_attempts": 0,
+            "warnings": [],
             "error": {"code": error.code, "message": error.message, "details": error.details},
             "validated_output": {},
         }
@@ -770,44 +1039,24 @@ def generate_narration_candidate(
             result,
             media_type="application/vnd.ai-learning.narration-provider-result+json",
         )
-        rejected_candidate = {
-            "schema_version": NARRATION_SCHEMA_VERSION,
-            "candidate_id": candidate_id,
-            "workspace_id": workspace_id,
-            "episode_id": episode_id,
-            "status": "rejected",
-            "created_at": narration_now(),
-            "run_id": current_run().run_id,
-            "trace_manifest_ref": f"runs/{current_run().run_id}/manifest.json",
-            "source_script_sha256": request["source_script_sha256"],
-            "script_sha256": None,
-            "script": None,
-            "transformation_report": None,
-            "validation": {
-                "schema_version": NARRATION_SCHEMA_VERSION,
-                "passed": False,
-                "error": {"code": error.code, "details": error.details},
-            },
-            "provider_attempt": {
-                "input_sha256": request["input_sha256"],
-                "request_artifact_ref": relative_artifact_ref(data_root, request_path),
-                "request_sha256": request_evidence["sha256"],
-                "result_artifact_ref": relative_artifact_ref(data_root, result_path),
-                "result_sha256": result_evidence["sha256"],
-            },
-            "speech_synthesis_attempted": False,
-        }
-        persist_json_artifact(
-            candidate_root / "candidate.json",
-            rejected_candidate,
-            media_type="application/vnd.ai-learning.narration-candidate+json",
+        attempt = _provider_attempt_evidence(
+            data_root,
+            request,
+            result,
+            request_path,
+            request_evidence["sha256"],
+            result_path,
+            result_evidence["sha256"],
         )
-        current_run().record(
-            "narration_candidate_rejected",
+        _persist_rejected_candidate(
+            data_root,
+            candidate_root,
             candidate_id=candidate_id,
             workspace_id=workspace_id,
             episode_id=episode_id,
-            error_code=error.code,
+            request=request,
+            attempt=attempt,
+            error=error,
         )
         raise NarrationRejected(
             error.code,
@@ -823,51 +1072,24 @@ def generate_narration_candidate(
     try:
         artifacts = validate_narration_result(request, result)
     except NarrationRejected as error:
-        attempt = {key: value for key, value in result.items() if key != "validated_output"}
-        attempt.update(
-            {
-                "input_sha256": request["input_sha256"],
-                "output_sha256": stable_json_hash(result.get("validated_output", {})),
-                "prompt_template_version": request["prompt_template_version"],
-                "output_schema_version": request["output_schema_version"],
-                "request_artifact_ref": relative_artifact_ref(data_root, request_path),
-                "request_sha256": request_evidence["sha256"],
-                "result_artifact_ref": relative_artifact_ref(data_root, result_path),
-                "result_sha256": result_evidence["sha256"],
-            }
+        attempt = _provider_attempt_evidence(
+            data_root,
+            request,
+            result,
+            request_path,
+            request_evidence["sha256"],
+            result_path,
+            result_evidence["sha256"],
         )
-        rejected_candidate = {
-            "schema_version": NARRATION_SCHEMA_VERSION,
-            "candidate_id": candidate_id,
-            "workspace_id": workspace_id,
-            "episode_id": episode_id,
-            "status": "rejected",
-            "created_at": narration_now(),
-            "run_id": current_run().run_id,
-            "trace_manifest_ref": f"runs/{current_run().run_id}/manifest.json",
-            "source_script_sha256": request["source_script_sha256"],
-            "script_sha256": None,
-            "script": None,
-            "transformation_report": None,
-            "validation": {
-                "schema_version": NARRATION_SCHEMA_VERSION,
-                "passed": False,
-                "error": {"code": error.code, "details": error.details},
-            },
-            "provider_attempt": attempt,
-            "speech_synthesis_attempted": False,
-        }
-        persist_json_artifact(
-            candidate_root / "candidate.json",
-            rejected_candidate,
-            media_type="application/vnd.ai-learning.narration-candidate+json",
-        )
-        current_run().record(
-            "narration_candidate_rejected",
+        _persist_rejected_candidate(
+            data_root,
+            candidate_root,
             candidate_id=candidate_id,
             workspace_id=workspace_id,
             episode_id=episode_id,
-            error_code=error.code,
+            request=request,
+            attempt=attempt,
+            error=error,
         )
         raise NarrationRejected(
             error.code,
@@ -876,20 +1098,14 @@ def generate_narration_candidate(
             details={**error.details, "candidate_id": candidate_id},
         ) from error
     script = cast(dict[str, Any], artifacts["script"])
-    attempt = {
-        key: value for key, value in result.items() if key != "validated_output"
-    }
-    attempt.update(
-        {
-            "input_sha256": request["input_sha256"],
-            "output_sha256": stable_json_hash(result["validated_output"]),
-            "prompt_template_version": request["prompt_template_version"],
-            "output_schema_version": request["output_schema_version"],
-            "request_artifact_ref": relative_artifact_ref(data_root, request_path),
-            "request_sha256": request_evidence["sha256"],
-            "result_artifact_ref": relative_artifact_ref(data_root, result_path),
-            "result_sha256": result_evidence["sha256"],
-        }
+    attempt = _provider_attempt_evidence(
+        data_root,
+        request,
+        result,
+        request_path,
+        request_evidence["sha256"],
+        result_path,
+        result_evidence["sha256"],
     )
     candidate = {
         "schema_version": NARRATION_SCHEMA_VERSION,
@@ -1039,6 +1255,80 @@ def list_narration_candidates(data_root: Path, workspace_id: str) -> list[dict[s
     return summaries
 
 
+def _validate_candidate_integrity(
+    data_root: Path, candidate: dict[str, Any], candidate_path: Path
+) -> None:
+    """Recompute the script and artifact hash chains immediately before approval.
+
+    Inputs:
+        data_root: Private local application data root containing the original run manifest.
+        candidate: Retained candidate proposed for approval.
+        candidate_path: Exact candidate artifact path whose bytes must match the trace.
+    Functionality:
+        Rehashes source/spoken segments, full script text, and the complete candidate file.
+    Outputs:
+        None when every stored digest and original trace artifact digest still matches.
+    Failures:
+        Raises NarrationRejected for missing, corrupt, or changed candidate evidence.
+    """
+    script = candidate.get("script")
+    if not isinstance(script, dict) or not isinstance(script.get("segments"), list):
+        raise NarrationRejected(
+            "narration_candidate_integrity_failed",
+            "The retained narration candidate no longer matches its validated artifact.",
+            status_code=409,
+        )
+    segments = cast(list[Any], script["segments"])
+    valid_segments = bool(segments)
+    spoken_parts: list[str] = []
+    for segment in segments:
+        if not isinstance(segment, dict):
+            valid_segments = False
+            break
+        source_text = segment.get("source_text")
+        spoken_text = segment.get("spoken_text")
+        if not isinstance(source_text, str) or not isinstance(spoken_text, str):
+            valid_segments = False
+            break
+        source_sha = hashlib.sha256(source_text.encode("utf-8")).hexdigest()
+        spoken_sha = hashlib.sha256(spoken_text.encode("utf-8")).hexdigest()
+        if (
+            source_sha != segment.get("source_text_sha256")
+            or spoken_sha != segment.get("spoken_text_sha256")
+        ):
+            valid_segments = False
+            break
+        spoken_parts.append(spoken_text)
+    full_sha = hashlib.sha256("\n\n".join(spoken_parts).encode("utf-8")).hexdigest()
+    manifest_path = data_root / "runs" / str(candidate.get("run_id", "")) / "manifest.json"
+    artifact_hash_valid = False
+    if manifest_path.is_file():
+        try:
+            manifest = cast(
+                dict[str, Any], json.loads(manifest_path.read_text(encoding="utf-8"))
+            )
+            candidate_sha = hashlib.sha256(candidate_path.read_bytes()).hexdigest()
+            artifact_hash_valid = any(
+                isinstance(artifact, dict)
+                and artifact.get("path") == str(candidate_path)
+                and artifact.get("sha256") == candidate_sha
+                for artifact in cast(list[Any], manifest.get("artifacts", []))
+            )
+        except (OSError, json.JSONDecodeError):
+            artifact_hash_valid = False
+    if (
+        not valid_segments
+        or full_sha != script.get("full_text_sha256")
+        or full_sha != candidate.get("script_sha256")
+        or not artifact_hash_valid
+    ):
+        raise NarrationRejected(
+            "narration_candidate_integrity_failed",
+            "The retained narration candidate no longer matches its validated artifact.",
+            status_code=409,
+        )
+
+
 @traced
 def decide_narration_candidate(
     data_root: Path, candidate_id: str, *, approve: bool, supersede: bool
@@ -1067,6 +1357,7 @@ def decide_narration_candidate(
             "Only a candidate that passed every narration validation gate can be decided.",
             status_code=409,
         )
+    _validate_candidate_integrity(data_root, candidate, candidate_path)
     decision_path = candidate_path.parent / "decision.json"
     if decision_path.is_file():
         decision = cast(dict[str, Any], json.loads(decision_path.read_text(encoding="utf-8")))
@@ -1078,8 +1369,16 @@ def decide_narration_candidate(
             )
         approved = None
         if decision["status"] == "approved":
-            approved = read_approved_narration_script(
-                data_root, str(candidate["workspace_id"])
+            candidate_approved_path = candidate_path.parent / "approved-script.json"
+            if not candidate_approved_path.is_file():
+                raise NarrationRejected(
+                    "narration_candidate_integrity_failed",
+                    "The immutable approved script artifact is missing.",
+                    status_code=409,
+                )
+            approved = cast(
+                dict[str, Any],
+                json.loads(candidate_approved_path.read_text(encoding="utf-8")),
             )
         return {"candidate": candidate, "decision": decision, "approved_script": approved}
     workspace_root = data_root / "book-workspaces" / str(candidate["workspace_id"])
@@ -1126,6 +1425,13 @@ def decide_narration_candidate(
             "script": candidate["script"],
             "transformation_report": candidate["transformation_report"],
         }
+        candidate_approved_path = candidate_path.parent / "approved-script.json"
+        approved_evidence = persist_json_artifact(
+            candidate_approved_path,
+            approved_script,
+            media_type="application/vnd.ai-learning.approved-narration-script+json",
+        )
+        decision["approved_artifact_sha256"] = approved_evidence["sha256"]
         digest = atomic_write_json(approved_path, approved_script)
         record_artifact(
             approved_path,

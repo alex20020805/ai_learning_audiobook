@@ -1,4 +1,6 @@
 import json
+import os
+import subprocess
 from pathlib import Path
 from typing import Any, cast
 
@@ -7,7 +9,10 @@ from httpx import ASGITransport, AsyncClient
 from test_episode_generation import create_confirmed_generation_plan
 
 from ai_learning_audiobook.app import create_app
-from ai_learning_audiobook.narration_service import NarrationRejected
+from ai_learning_audiobook.narration_service import (
+    DEFAULT_LLAMA_MODEL_SHA256,
+    NarrationRejected,
+)
 
 
 def successful_local_text_runtime(request: dict[str, Any]) -> dict[str, Any]:
@@ -28,7 +33,7 @@ def successful_local_text_runtime(request: dict[str, Any]) -> dict[str, Any]:
         "requested_model": "Qwen3.5-9B-Q6_K.gguf",
         "reported_model": "Qwen3.5-9B-Q6_K.gguf",
         "runtime_version": "b10090-7347430f4",
-        "model_sha256": "9" * 64,
+        "model_sha256": DEFAULT_LLAMA_MODEL_SHA256,
         "started_at": "2026-08-27T12:00:00+00:00",
         "finished_at": "2026-08-27T12:00:01+00:00",
         "latency_ms": 1000.0,
@@ -43,6 +48,7 @@ def successful_local_text_runtime(request: dict[str, Any]) -> dict[str, Any]:
         "actual_cost_usd": 0.0,
         "network_used": False,
         "loopback_used": True,
+        "validation_attempts": 1,
         "validated_output": {
             "segments": [
                 {"node_id": segment["node_id"], "replacements": []}
@@ -132,6 +138,7 @@ async def test_learner_approves_one_retained_source_grounded_narration_candidate
     assert candidate["provider_attempt"]["network_used"] is False
     assert candidate["provider_attempt"]["loopback_used"] is True
     assert candidate["provider_attempt"]["actual_cost_usd"] == 0
+    assert candidate["provider_attempt"]["validation_attempts"] == 1
     assert candidate["script"]["segments"]
     assert all(segment["page_references"] for segment in candidate["script"]["segments"])
     assert inspected.status_code == 200
@@ -226,6 +233,8 @@ async def test_incomplete_model_output_is_retained_as_rejected_and_cannot_be_app
     assert retained.status_code == 200
     assert retained.json()["candidate"]["status"] == "rejected"
     assert retained.json()["candidate"]["validation"]["passed"] is False
+    assert retained.json()["candidate"]["provider_attempt"]["validation_attempts"] == 1
+    assert retained.json()["candidate"]["provider_attempt"]["output_sha256"]
     assert retained.json()["candidate"]["speech_synthesis_attempted"] is False
     assert approval.status_code == 409
     assert approval.json()["error"]["code"] == "narration_candidate_not_approvable"
@@ -413,6 +422,14 @@ async def test_unqualified_runtime_failure_is_retained_without_source_text_in_tr
     assert generated.status_code == 409
     assert generated.json()["error"]["code"] == "local_text_runtime_unqualified"
     assert retained.json()["candidate"]["status"] == "rejected"
+    failed_attempt = retained.json()["candidate"]["provider_attempt"]
+    assert failed_attempt["requested_model"] == "Qwen3.5-9B-Q6_K.gguf"
+    assert failed_attempt["started_at"]
+    assert failed_attempt["finished_at"]
+    assert failed_attempt["latency_ms"] >= 0
+    assert failed_attempt["actual_cost_usd"] == 0
+    assert failed_attempt["validation_attempts"] == 0
+    assert failed_attempt["output_sha256"]
     trace_text = json.dumps(trace.json())
     assert "faithful source evidence remains complete" not in trace_text
     assert '"type": "private_content"' in trace_text
@@ -473,6 +490,10 @@ async def test_new_candidate_requires_explicit_supersession_of_approved_script(
         active = await client.get(
             f"/api/book-workspaces/{workspace_id}/approved-narration-script"
         )
+        replayed_first = await client.post(
+            f"/api/narration-candidates/{first_id}/decisions",
+            json={"approve": True, "supersede": False},
+        )
 
     assert first_approval.status_code == 200
     assert conflict.status_code == 409
@@ -482,3 +503,142 @@ async def test_new_candidate_requires_explicit_supersession_of_approved_script(
     assert superseded.json()["approved_script"]["supersedes_candidate_id"] == first_id
     assert retained_first.json()["decision"] == first_approval.json()["decision"]
     assert active.json()["approved_script"]["candidate_id"] == second_id
+    assert replayed_first.json()["approved_script"]["candidate_id"] == first_id
+
+
+@pytest.mark.asyncio
+async def test_fabricated_or_schema_invalid_transformations_never_reach_approval(
+    tmp_path: Path,
+) -> None:
+    """Reject additions and loose provider output at the provider-neutral boundary."""
+
+    def fabricated_runtime(request: dict[str, Any]) -> dict[str, Any]:
+        result = successful_local_text_runtime(request)
+        segments = cast(dict[str, Any], result["validated_output"])["segments"]
+        source_text = request["source_packet"][0]["source_text"]
+        segments[0]["replacements"] = [
+            {"source_text": source_text, "spoken_text": f"{source_text} Invented explanation."}
+        ]
+        return result
+
+    app = create_app(tmp_path, narration_text_runner=fabricated_runtime)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        workspace_id, _, plan = await create_confirmed_generation_plan(client)
+        episode = await client.post(
+            f"/api/book-workspaces/{workspace_id}/episodes",
+            json={"plan_id": plan["plan_id"], "session_number": 1},
+        )
+        payload = {
+            "episode_id": episode.json()["episode"]["episode_id"],
+            "text_route": "local_llama",
+            "run_mode": "real_evaluation",
+            "operator_action": True,
+        }
+        fabricated = await client.post(
+            f"/api/book-workspaces/{workspace_id}/narration-candidates", json=payload
+        )
+
+    assert fabricated.status_code == 409
+    assert fabricated.json()["error"]["code"] == "narration_fidelity_failed"
+
+    def loose_schema_runtime(request: dict[str, Any]) -> dict[str, Any]:
+        result = successful_local_text_runtime(request)
+        result["unexpected"] = True
+        segments = cast(dict[str, Any], result["validated_output"])["segments"]
+        segments[0]["replacements"] = [{"source_text": 42, "spoken_text": "42"}]
+        return result
+
+    second_root = tmp_path / "loose-schema"
+    app = create_app(second_root, narration_text_runner=loose_schema_runtime)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        workspace_id, _, plan = await create_confirmed_generation_plan(client)
+        episode = await client.post(
+            f"/api/book-workspaces/{workspace_id}/episodes",
+            json={"plan_id": plan["plan_id"], "session_number": 1},
+        )
+        invalid = await client.post(
+            f"/api/book-workspaces/{workspace_id}/narration-candidates",
+            json={**payload, "episode_id": episode.json()["episode"]["episode_id"]},
+        )
+
+    assert invalid.status_code == 409
+    assert invalid.json()["error"]["code"] == "invalid_narration_result"
+
+
+@pytest.mark.asyncio
+async def test_approval_revalidates_candidate_hashes_before_freezing(
+    tmp_path: Path,
+) -> None:
+    """Refuse a persisted candidate whose script bytes changed after validation."""
+    app = create_app(tmp_path, narration_text_runner=successful_local_text_runtime)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        workspace_id, _, plan = await create_confirmed_generation_plan(client)
+        episode = await client.post(
+            f"/api/book-workspaces/{workspace_id}/episodes",
+            json={"plan_id": plan["plan_id"], "session_number": 1},
+        )
+        generated = await client.post(
+            f"/api/book-workspaces/{workspace_id}/narration-candidates",
+            json={
+                "episode_id": episode.json()["episode"]["episode_id"],
+                "text_route": "local_llama",
+                "run_mode": "real_evaluation",
+                "operator_action": True,
+            },
+        )
+        candidate = generated.json()["candidate"]
+        candidate_path = (
+            tmp_path
+            / "book-workspaces"
+            / workspace_id
+            / "narration-candidates"
+            / candidate["candidate_id"]
+            / "candidate.json"
+        )
+        tampered = json.loads(candidate_path.read_text(encoding="utf-8"))
+        tampered["script"]["segments"][0]["spoken_text"] += " fabricated"
+        candidate_path.write_text(json.dumps(tampered), encoding="utf-8")
+        approval = await client.post(
+            f"/api/narration-candidates/{candidate['candidate_id']}/decisions",
+            json={"approve": True, "supersede": False},
+        )
+
+    assert approval.status_code == 409
+    assert approval.json()["error"]["code"] == "narration_candidate_integrity_failed"
+
+
+def test_local_qwen_launcher_qualifies_cli_version_before_model_bytes(tmp_path: Path) -> None:
+    """Keep the CLI-version format pin exercised without starting llama.cpp."""
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    runtime = fake_bin / "llama-server"
+    model = tmp_path / "Qwen3.5-9B-Q6_K.gguf"
+    model.write_bytes(b"not-the-pinned-model")
+    launcher = Path(__file__).parents[1] / "scripts" / "start_local_qwen.sh"
+    environment = {
+        **os.environ,
+        "PATH": f"{fake_bin}:/usr/bin:/bin",
+        "AI_AUDIOBOOK_LLAMA_API_KEY": "test-private-key",
+    }
+    runtime.write_text("#!/bin/sh\nprintf 'version: 10090 (7347430f4)\\n'\n", encoding="utf-8")
+    runtime.chmod(0o700)
+    accepted_build = subprocess.run(
+        [str(launcher), str(model)],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=environment,
+    )
+    runtime.write_text("#!/bin/sh\nprintf 'version: 10090 (wrong)\\n'\n", encoding="utf-8")
+    rejected_build = subprocess.run(
+        [str(launcher), str(model)],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=environment,
+    )
+
+    assert accepted_build.returncode == 2
+    assert "model bytes do not match" in accepted_build.stderr
+    assert rejected_build.returncode == 2
+    assert "does not match pinned version: 10090 (7347430f4)" in rejected_build.stderr

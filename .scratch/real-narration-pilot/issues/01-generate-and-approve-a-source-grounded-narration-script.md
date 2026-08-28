@@ -4,7 +4,7 @@
 
 **Blocked by:** None — can start immediately.
 
-**Status:** resolved
+**Status:** in-review
 
 - [x] An explicit real-evaluation action invokes a qualified text-model runtime through the provider-neutral contract; ordinary contract tests remain offline and cannot invoke it.
 - [x] Every candidate records the exact source packet, model and runtime identity, prompt and schema versions, settings, timestamps, latency, cost, validation attempts, input/output hashes, and bounded redacted evidence.
@@ -17,6 +17,6 @@
 ## QA Summary
 
 - Exercised generation, full source/narration inspection, approval, rejection, exact replay, conflicting decisions, explicit supersession, reload/restart persistence, malformed fields and identities, absent operator consent, unsupported routes, unqualified runtime, incomplete output, trace redaction, and proof of zero Speech Synthesis and paid use through the public HTTP/browser boundary.
-- Adversarial runs found and fixed four defects: private source previews in Function Spans, single-response output-budget exhaustion, unconstrained structured-output array/string loops, and a launcher mismatch between CLI-version and API build formats. Each behavior is covered by the retained HTTP regression suite or the real-runtime QA gate.
+- Adversarial runs found and fixed defects in trace privacy, output-budget batching, structured-output bounds, launcher version qualification, fidelity enforcement, provider-neutral schema validation, failed-attempt evidence, and approval-time artifact integrity. Each behavior now has retained regression coverage or qualified real-runtime evidence.
 - Qualified the API-key-protected loopback runtime with llama.cpp `b10090-7347430f4` and Qwen3.5 9B Q6_K SHA-256 `91898433cf5ce0a8f45516a4cc3e9343b6e01d052d01f684309098c66a326c59`. An isolated real request produced nine ordered page-linked segments in 25.751 seconds with every gate passing, 100% source-token retention, zero cost, no external network, and no speech, then froze the approved script successfully.
-- Ticket tests, Ruff, and strict mypy pass. The full suite passes 69 of 70 tests; the sole failure reads the pre-existing user-owned modified three-slice acceptance packet, whose missing run/play section is outside this ticket and was intentionally not overwritten.
+- Ticket tests, Ruff, and strict mypy pass. Publication and clean-tree full-suite evidence remain pending before this ticket can be resolved.
