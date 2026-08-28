@@ -551,7 +551,14 @@ async def test_fabricated_or_schema_invalid_transformations_never_reach_approval
         result = successful_local_text_runtime(request)
         result["unexpected"] = True
         result["error"] = "private-malformed-result-marker"
-        result["settings"] = {"private": "private-malformed-result-marker"}
+        result["settings"] = {
+            **request["settings"],
+            "batching": "private-malformed-result-marker",
+            "batch_count": 999,
+            "max_source_items_per_batch": 10,
+            "max_source_characters_per_batch": 2000,
+            "max_output_tokens_per_batch": 2048,
+        }
         segments = cast(dict[str, Any], result["validated_output"])["segments"]
         segments[0]["replacements"] = [{"source_text": 42, "spoken_text": "42"}]
         return result

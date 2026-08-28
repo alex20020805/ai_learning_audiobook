@@ -402,6 +402,29 @@ def _qualified_runtime_rejection(
     )
 
 
+def _expected_provider_settings(request: dict[str, Any]) -> dict[str, Any]:
+    """Derive the only qualified settings mapping permitted for this local request.
+
+    Inputs:
+        request: Application-owned narration request with source packet and base settings.
+    Functionality:
+        Adds exact deterministic batching and per-batch output limits to the base contract.
+    Outputs:
+        Complete settings mapping shared by invocation, validation, and public evidence.
+    Failures:
+        Raises NarrationRejected when the application-owned source packet is invalid.
+    """
+    batches = _source_batches(cast(list[dict[str, Any]], request["source_packet"]))
+    return {
+        **cast(dict[str, Any], request["settings"]),
+        "batching": "ordered-source-packet-v1",
+        "batch_count": len(batches),
+        "max_source_items_per_batch": 10,
+        "max_source_characters_per_batch": 2000,
+        "max_output_tokens_per_batch": 2048,
+    }
+
+
 def invoke_local_qwen(request: dict[str, Any]) -> dict[str, Any]:
     """Invoke and qualify the pinned Qwen3.5 runtime through llama.cpp loopback HTTP.
 
@@ -476,14 +499,7 @@ def invoke_local_qwen(request: dict[str, Any]) -> dict[str, Any]:
     reported_model = ""
     started_at = narration_now()
     started = monotonic()
-    settings = {
-        **cast(dict[str, Any], request["settings"]),
-        "batching": "ordered-source-packet-v1",
-        "batch_count": len(batches),
-        "max_source_items_per_batch": 10,
-        "max_source_characters_per_batch": 2000,
-        "max_output_tokens_per_batch": 2048,
-    }
+    settings = _expected_provider_settings(request)
     for batch in batches:
         source_json = json.dumps(batch, ensure_ascii=False, separators=(",", ":"))
         batch_schema = _replacement_plan_schema(
@@ -660,20 +676,8 @@ def _validate_provider_result_contract(
     usage = result["usage"]
     output = result["validated_output"]
     warnings = result["warnings"]
-    expected_settings = {
-        "temperature",
-        "max_output_tokens",
-        "schema_enforced",
-        "tools_enabled",
-        "thinking_enabled",
-    }
-    batch_settings = {
-        "batching",
-        "batch_count",
-        "max_source_items_per_batch",
-        "max_source_characters_per_batch",
-        "max_output_tokens_per_batch",
-    }
+    base_settings = cast(dict[str, Any], request["settings"])
+    expected_settings = _expected_provider_settings(request)
     qualification = cast(dict[str, Any], request["runtime_qualification"])
     scalar_contract_valid = (
         result["provider_kind"] == qualification["provider_kind"]
@@ -695,15 +699,7 @@ def _validate_provider_result_contract(
     )
     settings_valid = (
         isinstance(settings, dict)
-        and (
-            set(settings) == expected_settings
-            or set(settings) == expected_settings | batch_settings
-        )
-        and settings.get("temperature") == 0
-        and settings.get("max_output_tokens") == 4096
-        and settings.get("schema_enforced") is True
-        and settings.get("tools_enabled") is False
-        and settings.get("thinking_enabled") is False
+        and settings in (base_settings, expected_settings)
     )
     usage_valid = (
         isinstance(usage, dict)
@@ -959,17 +955,10 @@ def _bounded_attempt_metadata(
             rejected_hashes[key] = stable_json_hash(value)
     settings = result.get("settings")
     base_settings = cast(dict[str, Any], request["settings"])
-    batch_keys = {
-        "batching",
-        "batch_count",
-        "max_source_items_per_batch",
-        "max_source_characters_per_batch",
-        "max_output_tokens_per_batch",
-    }
+    expected_settings = _expected_provider_settings(request)
     settings_valid = (
         isinstance(settings, dict)
-        and all(settings.get(key) == value for key, value in base_settings.items())
-        and set(settings) in (set(base_settings), set(base_settings) | batch_keys)
+        and settings in (base_settings, expected_settings)
         and len(json.dumps(settings, sort_keys=True)) <= 1000
     )
     safe["settings"] = settings if settings_valid else None
