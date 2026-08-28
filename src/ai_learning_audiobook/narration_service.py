@@ -347,6 +347,61 @@ def _source_batches(
     return batches
 
 
+def _qualified_runtime_rejection(
+    error: NarrationRejected,
+    *,
+    model_name: str,
+    runtime_version: str,
+    model_sha256: str,
+    started_at: str,
+    started: float,
+    settings: dict[str, Any],
+    usage: dict[str, int],
+) -> NarrationRejected:
+    """Attach already observed local-runtime identity to a later provider failure.
+
+    Inputs:
+        error: Stable adapter rejection raised after runtime qualification.
+        model_name: Qualified local model filename.
+        runtime_version: Qualified llama.cpp API build identity.
+        model_sha256: Digest of the qualified model bytes.
+        started_at: Provider-attempt start timestamp.
+        started: Monotonic start used for trustworthy elapsed time.
+        settings: Exact bounded request and batching settings.
+        usage: Token usage accumulated before failure.
+    Functionality:
+        Wraps the error with private partial-attempt evidence for durable retention.
+    Outputs:
+        Equivalent NarrationRejected carrying qualified identity and timing evidence.
+    Failures:
+        None.
+    """
+    return NarrationRejected(
+        error.code,
+        error.message,
+        status_code=error.status_code,
+        details={
+            **error.details,
+            "qualified_attempt": {
+                "provider_kind": "local_llama",
+                "requested_model": model_name,
+                "reported_model": model_name,
+                "runtime_version": runtime_version,
+                "model_sha256": model_sha256,
+                "started_at": started_at,
+                "finished_at": narration_now(),
+                "latency_ms": round((monotonic() - started) * 1000, 3),
+                "settings": settings,
+                "usage": usage,
+                "actual_cost_usd": 0.0,
+                "network_used": False,
+                "loopback_used": True,
+                "validation_attempts": 0,
+            },
+        },
+    )
+
+
 def invoke_local_qwen(request: dict[str, Any]) -> dict[str, Any]:
     """Invoke and qualify the pinned Qwen3.5 runtime through llama.cpp loopback HTTP.
 
@@ -421,6 +476,14 @@ def invoke_local_qwen(request: dict[str, Any]) -> dict[str, Any]:
     reported_model = ""
     started_at = narration_now()
     started = monotonic()
+    settings = {
+        **cast(dict[str, Any], request["settings"]),
+        "batching": "ordered-source-packet-v1",
+        "batch_count": len(batches),
+        "max_source_items_per_batch": 10,
+        "max_source_characters_per_batch": 2000,
+        "max_output_tokens_per_batch": 2048,
+    }
     for batch in batches:
         source_json = json.dumps(batch, ensure_ascii=False, separators=(",", ":"))
         batch_schema = _replacement_plan_schema(
@@ -445,10 +508,10 @@ def invoke_local_qwen(request: dict[str, Any]) -> dict[str, Any]:
                 },
             },
         }
-        response = _loopback_json(
-            base_url, "/v1/chat/completions", payload, api_key=api_key
-        )
         try:
+            response = _loopback_json(
+                base_url, "/v1/chat/completions", payload, api_key=api_key
+            )
             choice = cast(dict[str, Any], cast(list[Any], response["choices"])[0])
             if choice.get("finish_reason") != "stop":
                 raise NarrationRejected(
@@ -466,23 +529,34 @@ def invoke_local_qwen(request: dict[str, Any]) -> dict[str, Any]:
             usage = cast(dict[str, Any], response.get("usage", {}))
             for key in aggregate_usage:
                 aggregate_usage[key] += int(usage.get(key, 0))
-        except NarrationRejected:
-            raise
+        except NarrationRejected as error:
+            raise _qualified_runtime_rejection(
+                error,
+                model_name=expected_model_name,
+                runtime_version=build,
+                model_sha256=model_sha,
+                started_at=started_at,
+                started=started,
+                settings=settings,
+                usage=aggregate_usage,
+            ) from error
         except (KeyError, IndexError, TypeError, ValueError, json.JSONDecodeError) as error:
-            raise NarrationRejected(
+            malformed = NarrationRejected(
                 "invalid_local_text_response",
                 "A local narration batch did not satisfy the structured-output envelope.",
                 status_code=409,
+            )
+            raise _qualified_runtime_rejection(
+                malformed,
+                model_name=expected_model_name,
+                runtime_version=build,
+                model_sha256=model_sha,
+                started_at=started_at,
+                started=started,
+                settings=settings,
+                usage=aggregate_usage,
             ) from error
     latency_ms = round((monotonic() - started) * 1000, 3)
-    settings = {
-        **cast(dict[str, Any], request["settings"]),
-        "batching": "ordered-source-packet-v1",
-        "batch_count": len(batches),
-        "max_source_items_per_batch": 10,
-        "max_source_characters_per_batch": 2000,
-        "max_output_tokens_per_batch": 2048,
-    }
     return {
         "provider_kind": "local_llama",
         "requested_model": expected_model_name,
@@ -836,6 +910,103 @@ def validate_narration_result(request: dict[str, Any], result: dict[str, Any]) -
     return {"script": script, "transformation_report": report, "validation": validation}
 
 
+def _bounded_attempt_metadata(
+    request: dict[str, Any], result: dict[str, Any]
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """Expose only qualified, contract-shaped provider metadata from an untrusted result.
+
+    Inputs:
+        request: Application-owned request with exact qualification and setting values.
+        result: Provider result that may have failed schema validation.
+    Functionality:
+        Allowlists exact identity, timestamps, settings, usage, cost, locality, and attempt count;
+        invalid values become null plus a digest instead of crossing the public boundary.
+    Outputs:
+        Safe metadata mapping and field-level digests for every rejected value.
+    Failures:
+        Propagates JSON hashing failures only for values that could not have been persisted.
+    """
+    qualification = cast(dict[str, Any], request["runtime_qualification"])
+    expected_identities = {
+        "provider_kind": qualification["provider_kind"],
+        "requested_model": qualification["model_name"],
+        "reported_model": qualification["model_name"],
+        "runtime_version": qualification["runtime_version"],
+        "model_sha256": qualification["model_sha256"],
+    }
+    safe: dict[str, Any] = {}
+    rejected_hashes: dict[str, str] = {}
+    for key, expected in expected_identities.items():
+        value = result.get(key)
+        if value == expected or (key == "reported_model" and value is None):
+            safe[key] = value
+        else:
+            safe[key] = None
+            rejected_hashes[key] = stable_json_hash(value)
+    for key in ("started_at", "finished_at"):
+        value = result.get(key)
+        try:
+            parsed = datetime.fromisoformat(value) if isinstance(value, str) else None
+            valid = (
+                parsed is not None
+                and parsed.tzinfo is not None
+                and len(cast(str, value)) <= 64
+            )
+        except ValueError:
+            valid = False
+        safe[key] = value if valid else None
+        if not valid:
+            rejected_hashes[key] = stable_json_hash(value)
+    settings = result.get("settings")
+    base_settings = cast(dict[str, Any], request["settings"])
+    batch_keys = {
+        "batching",
+        "batch_count",
+        "max_source_items_per_batch",
+        "max_source_characters_per_batch",
+        "max_output_tokens_per_batch",
+    }
+    settings_valid = (
+        isinstance(settings, dict)
+        and all(settings.get(key) == value for key, value in base_settings.items())
+        and set(settings) in (set(base_settings), set(base_settings) | batch_keys)
+        and len(json.dumps(settings, sort_keys=True)) <= 1000
+    )
+    safe["settings"] = settings if settings_valid else None
+    if not settings_valid:
+        rejected_hashes["settings"] = stable_json_hash(settings)
+    usage = result.get("usage")
+    usage_valid = (
+        isinstance(usage, dict)
+        and set(usage) == {"prompt_tokens", "completion_tokens", "total_tokens"}
+        and all(
+            isinstance(value, int) and not isinstance(value, bool) and value >= 0
+            for value in usage.values()
+        )
+    )
+    safe["usage"] = usage if usage_valid else None
+    if not usage_valid:
+        rejected_hashes["usage"] = stable_json_hash(usage)
+    scalar_rules: dict[str, Callable[[object], bool]] = {
+        "latency_ms": lambda value: isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and value >= 0,
+        "actual_cost_usd": lambda value: value == 0.0,
+        "network_used": lambda value: value is False,
+        "loopback_used": lambda value: value is True,
+        "validation_attempts": lambda value: isinstance(value, int)
+        and not isinstance(value, bool)
+        and value >= 0,
+    }
+    for key, rule in scalar_rules.items():
+        value = result.get(key)
+        valid = rule(value)
+        safe[key] = value if valid else None
+        if not valid:
+            rejected_hashes[key] = stable_json_hash(value)
+    return safe, rejected_hashes
+
+
 def _provider_attempt_evidence(
     data_root: Path,
     request: dict[str, Any],
@@ -862,30 +1033,19 @@ def _provider_attempt_evidence(
     Failures:
         Propagates invalid artifact-reference failures.
     """
-    public_fields = {
-        "provider_kind",
-        "requested_model",
-        "reported_model",
-        "runtime_version",
-        "model_sha256",
-        "started_at",
-        "finished_at",
-        "latency_ms",
-        "settings",
-        "usage",
-        "actual_cost_usd",
-        "network_used",
-        "loopback_used",
-        "validation_attempts",
-    }
-    attempt = {key: result.get(key) for key in public_fields}
+    attempt, rejected_metadata_hashes = _bounded_attempt_metadata(request, result)
     output = result.get("validated_output", {})
     segments = output.get("segments", []) if isinstance(output, dict) else []
     warnings = result.get("warnings", [])
-    warning_hashes = [
-        hashlib.sha256(str(warning).encode("utf-8")).hexdigest()
-        for warning in (warnings[:10] if isinstance(warnings, list) else [])
-    ]
+    warning_hashes = (
+        [stable_json_hash(warning) for warning in warnings[:10]]
+        if isinstance(warnings, list)
+        else []
+    )
+    error_value = result.get("error", {})
+    error_code = error_value.get("code") if isinstance(error_value, dict) else None
+    if not isinstance(error_code, str) or len(error_code) > 100:
+        error_code = None
     attempt.update(
         {
             "input_sha256": request["input_sha256"],
@@ -898,9 +1058,10 @@ def _provider_attempt_evidence(
             "result_sha256": result_sha256,
             "redacted_evidence": {
                 "segment_count": len(segments) if isinstance(segments, list) else 0,
-                "error_code": cast(dict[str, Any], result.get("error", {})).get("code"),
+                "error_code": error_code,
                 "warning_count": len(warnings) if isinstance(warnings, list) else 0,
                 "warning_sha256": warning_hashes,
+                "rejected_metadata_sha256": rejected_metadata_hashes,
             },
         }
     )
@@ -953,7 +1114,10 @@ def _persist_rejected_candidate(
             "schema_version": NARRATION_SCHEMA_VERSION,
             "passed": False,
             "attempts": attempt["validation_attempts"],
-            "error": {"code": error.code, "details": error.details},
+            "error": {
+                "code": error.code,
+                "details_sha256": stable_json_hash(error.details),
+            },
         },
         "provider_attempt": attempt,
         "speech_synthesis_attempted": False,
@@ -1038,6 +1202,7 @@ def generate_narration_candidate(
         result = text_runner(request)
     except NarrationRejected as error:
         qualification = cast(dict[str, Any], request["runtime_qualification"])
+        partial_attempt = error.details.get("qualified_attempt")
         result = {
             "provider_kind": qualification["provider_kind"],
             "requested_model": qualification["model_name"],
@@ -1057,6 +1222,8 @@ def generate_narration_candidate(
             "error": {"code": error.code, "message": error.message, "details": error.details},
             "validated_output": {},
         }
+        if isinstance(partial_attempt, dict):
+            result.update(partial_attempt)
         result_evidence = persist_json_artifact(
             result_path,
             result,
@@ -1083,9 +1250,9 @@ def generate_narration_candidate(
         )
         raise NarrationRejected(
             error.code,
-            error.message,
+            "The local text attempt failed before a reviewable candidate was produced.",
             status_code=error.status_code,
-            details={**error.details, "candidate_id": candidate_id},
+            details={"candidate_id": candidate_id},
         ) from error
     result_evidence = persist_json_artifact(
         result_path,
@@ -1118,7 +1285,7 @@ def generate_narration_candidate(
             error.code,
             error.message,
             status_code=error.status_code,
-            details={**error.details, "candidate_id": candidate_id},
+            details={"candidate_id": candidate_id},
         ) from error
     script = cast(dict[str, Any], artifacts["script"])
     attempt = _provider_attempt_evidence(

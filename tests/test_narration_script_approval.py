@@ -423,6 +423,8 @@ async def test_unqualified_runtime_failure_is_retained_without_source_text_in_tr
 
     assert generated.status_code == 409
     assert generated.json()["error"]["code"] == "local_text_runtime_unqualified"
+    assert "leaked-sensitive-provider-text" not in generated.text
+    assert "faithful source evidence remains complete" not in generated.text
     assert retained.json()["candidate"]["status"] == "rejected"
     failed_attempt = retained.json()["candidate"]["provider_attempt"]
     assert failed_attempt["requested_model"] == "Qwen3.5-9B-Q6_K.gguf"
@@ -548,6 +550,8 @@ async def test_fabricated_or_schema_invalid_transformations_never_reach_approval
     def loose_schema_runtime(request: dict[str, Any]) -> dict[str, Any]:
         result = successful_local_text_runtime(request)
         result["unexpected"] = True
+        result["error"] = "private-malformed-result-marker"
+        result["settings"] = {"private": "private-malformed-result-marker"}
         segments = cast(dict[str, Any], result["validated_output"])["segments"]
         segments[0]["replacements"] = [{"source_text": 42, "spoken_text": "42"}]
         return result
@@ -564,9 +568,15 @@ async def test_fabricated_or_schema_invalid_transformations_never_reach_approval
             f"/api/book-workspaces/{workspace_id}/narration-candidates",
             json={**payload, "episode_id": episode.json()["episode"]["episode_id"]},
         )
+        retained_invalid = await client.get(
+            f"/api/book-workspaces/{workspace_id}/narration-candidates/"
+            f"{invalid.json()['error']['details']['candidate_id']}"
+        )
 
     assert invalid.status_code == 409
     assert invalid.json()["error"]["code"] == "invalid_narration_result"
+    assert "private-malformed-result-marker" not in invalid.text
+    assert "private-malformed-result-marker" not in retained_invalid.text
 
 
 @pytest.mark.asyncio
@@ -760,6 +770,12 @@ async def test_local_adapter_batches_large_source_and_retains_later_truncation(
     assert generated.json()["error"]["code"] == "local_text_output_truncated"
     assert retained.json()["candidate"]["status"] == "rejected"
     assert retained.json()["candidate"]["provider_attempt"]["validation_attempts"] == 0
+    assert retained.json()["candidate"]["provider_attempt"]["runtime_version"] == (
+        "b10090-7347430f4"
+    )
+    assert retained.json()["candidate"]["provider_attempt"]["model_sha256"] == (
+        DEFAULT_LLAMA_MODEL_SHA256
+    )
 
 
 @pytest.mark.asyncio
