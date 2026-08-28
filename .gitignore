@@ -9,3 +9,6 @@ __pycache__/
 *.pyc
 *.egg-info/
 .DS_Store
+CONTEXT.md
+MISSION.md
+NOTES.md

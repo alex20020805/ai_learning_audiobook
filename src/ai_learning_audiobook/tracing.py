@@ -22,6 +22,17 @@ _active_span_id: ContextVar[str | None] = ContextVar("active_trace_span_id", def
 _secret_keys = frozenset(
     {"authorization", "cookie", "password", "secret", "token", "api_key", "api-key"}
 )
+_private_content_keys = frozenset(
+    {
+        "source_text",
+        "spoken_text",
+        "correction_text",
+        "validated_output",
+        "provider_output",
+        "error",
+        "warnings",
+    }
+)
 TRACE_SCHEMA_VERSION = "1"
 SOFTWARE_VERSION = "0.1.0"
 
@@ -82,6 +93,14 @@ def trace_value(value: object, *, key: str | None = None, depth: int = 0) -> Jso
     """
     if key is not None and key.casefold() in _secret_keys:
         return {"type": "redacted", "value": "[REDACTED]"}
+    if key is not None and key.casefold() in _private_content_keys:
+        if isinstance(value, str):
+            return {
+                "type": "private_content",
+                "size": len(value),
+                "sha256": hashlib.sha256(value.encode("utf-8")).hexdigest(),
+            }
+        return {"type": "private_content", "value": "[HASH-ONLY]"}
     if value is None or isinstance(value, (bool, int, float)):
         return value
     if isinstance(value, Response):

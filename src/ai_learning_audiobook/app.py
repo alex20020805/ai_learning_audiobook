@@ -48,6 +48,15 @@ from ai_learning_audiobook.import_service import (
     import_source_document_content,
     list_published_book_workspaces,
 )
+from ai_learning_audiobook.narration_service import (
+    NarrationTextRunner,
+    decide_narration_candidate,
+    generate_narration_candidate,
+    invoke_local_qwen,
+    list_narration_candidates,
+    read_approved_narration_script,
+    read_narration_candidate,
+)
 from ai_learning_audiobook.planning_service import (
     PlanningRejected,
     confirm_chapter_plan,
@@ -132,6 +141,26 @@ class PaidApprovalDecisionRequest(BaseModel):
     override_budget: bool = False
 
 
+class NarrationCandidateRequest(BaseModel):
+    """Strict HTTP input for one explicit real text-model narration candidate."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    episode_id: str
+    text_route: str
+    run_mode: str
+    operator_action: bool
+
+
+class NarrationDecisionRequest(BaseModel):
+    """Strict HTTP input for one immutable narration candidate decision."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    approve: bool
+    supersede: bool = False
+
+
 class DeliveryConfigurationRequest(BaseModel):
     """Strict HTTP input for one explicitly approved delivery destination."""
 
@@ -211,11 +240,36 @@ def evaluation_rejection_response(error: EvaluationRejected) -> JSONResponse:
     )
 
 
-def create_app(data_root: Path) -> FastAPI:
+def narration_rejection_response(error: GenerationRejected) -> JSONResponse:
+    """Translate one narration-domain rejection into the stable traced HTTP envelope.
+
+    Inputs:
+        error: Narration-domain or prerequisite rejection with public code, details, and status.
+    Functionality:
+        Adds the active Orchestrator Run identity without exposing source or model output.
+    Outputs:
+        Stable JSON domain-error response.
+    Failures:
+        Raises when invoked outside an active trace or when serialization fails.
+    """
+    return JSONResponse(
+        status_code=error.status_code,
+        content={
+            "run_id": current_run().run_id,
+            "error": {"code": error.code, "message": error.message, "details": error.details},
+        },
+    )
+
+
+def create_app(
+    data_root: Path, *, narration_text_runner: NarrationTextRunner | None = None
+) -> FastAPI:
     """Create the private Local Orchestrator HTTP application.
 
     Inputs:
         data_root: Writable directory that exclusively contains pilot application data.
+        narration_text_runner: Optional external real-text boundary used by isolated HTTP tests;
+            production defaults to the qualified loopback Qwen adapter.
     Functionality:
         Configures the loopback-oriented API, durable request tracing, and Book Workspace
         persistence so production and tests cannot share state accidentally.
@@ -228,6 +282,7 @@ def create_app(data_root: Path) -> FastAPI:
     runs_root = data_root / "runs"
     runs_root.mkdir(parents=True, exist_ok=True)
     app = FastAPI(title="AI Learning Audiobook Local Orchestrator")
+    selected_narration_runner = narration_text_runner or invoke_local_qwen
 
     @app.middleware("http")
     async def trace_http_request(
@@ -716,6 +771,138 @@ def create_app(data_root: Path) -> FastAPI:
         return JSONResponse(
             status_code=status_code,
             content={"run_id": current_run().run_id, **outcome},
+        )
+
+    @app.post("/api/book-workspaces/{workspace_id}/narration-candidates")
+    @traced
+    async def post_narration_candidate(
+        workspace_id: str, candidate_request: NarrationCandidateRequest
+    ) -> JSONResponse:
+        """Generate one real source-grounded narration candidate without synthesizing speech.
+
+        Inputs:
+            workspace_id: Exact immutable Book Workspace identity.
+            candidate_request: Ready Episode, local text route, real mode, and explicit action.
+        Functionality:
+            Invokes the selected external text boundary, validates its source fidelity and
+            provenance, and retains a complete candidate for separate learner review.
+        Outputs:
+            HTTP 201 with the reviewable immutable candidate or a stable rejection.
+        Failures:
+            Converts NarrationRejected into its declared response and propagates unexpected I/O.
+        """
+        try:
+            candidate = generate_narration_candidate(
+                data_root,
+                workspace_id,
+                episode_id=candidate_request.episode_id,
+                text_route=candidate_request.text_route,
+                run_mode=candidate_request.run_mode,
+                operator_action=candidate_request.operator_action,
+                text_runner=selected_narration_runner,
+            )
+        except GenerationRejected as error:
+            current_run().record("validation_completed", outcome="rejected", error_code=error.code)
+            return narration_rejection_response(error)
+        return JSONResponse(
+            status_code=201,
+            content={"run_id": current_run().run_id, "candidate": candidate},
+        )
+
+    @app.get(
+        "/api/book-workspaces/{workspace_id}/narration-candidates/{candidate_id}"
+    )
+    @traced
+    async def get_narration_candidate(workspace_id: str, candidate_id: str) -> JSONResponse:
+        """Return one retained narration candidate and its separate decision evidence.
+
+        Inputs:
+            workspace_id: Exact immutable Book Workspace identity.
+            candidate_id: Exact narration candidate UUID.
+        Functionality:
+            Loads the immutable candidate and optional decision without invoking a provider.
+        Outputs:
+            HTTP 200 inspectable evidence or a stable not-found rejection.
+        Failures:
+            Converts NarrationRejected and propagates unexpected persistence corruption.
+        """
+        try:
+            outcome = read_narration_candidate(data_root, workspace_id, candidate_id)
+        except GenerationRejected as error:
+            return narration_rejection_response(error)
+        return JSONResponse(content={"run_id": current_run().run_id, **outcome})
+
+    @app.get("/api/book-workspaces/{workspace_id}/narration-candidates")
+    @traced
+    async def get_narration_candidates(workspace_id: str) -> JSONResponse:
+        """List reload-safe narration candidate summaries without returning source text.
+
+        Inputs:
+            workspace_id: Exact immutable Book Workspace identity.
+        Functionality:
+            Lists retained candidates and their effective decision status for browser recovery.
+        Outputs:
+            HTTP 200 ordered candidate summaries or a stable identity rejection.
+        Failures:
+            Converts NarrationRejected and propagates unexpected persistence corruption.
+        """
+        try:
+            candidates = list_narration_candidates(data_root, workspace_id)
+        except GenerationRejected as error:
+            return narration_rejection_response(error)
+        return JSONResponse(
+            content={"run_id": current_run().run_id, "candidates": candidates}
+        )
+
+    @app.post("/api/narration-candidates/{candidate_id}/decisions")
+    @traced
+    async def post_narration_candidate_decision(
+        candidate_id: str, decision_request: NarrationDecisionRequest
+    ) -> JSONResponse:
+        """Approve or reject one exact narration candidate without mutating the candidate.
+
+        Inputs:
+            candidate_id: Exact narration candidate UUID.
+            decision_request: Strict approval and explicit supersession booleans.
+        Functionality:
+            Persists an immutable decision and atomically points Speech Synthesis at an approved
+            script; exact repeated decisions are idempotent and conflicting decisions fail.
+        Outputs:
+            HTTP 200 candidate, decision, and optional approved-script evidence.
+        Failures:
+            Converts NarrationRejected and propagates unexpected persistence corruption.
+        """
+        try:
+            outcome = decide_narration_candidate(
+                data_root,
+                candidate_id,
+                approve=decision_request.approve,
+                supersede=decision_request.supersede,
+            )
+        except GenerationRejected as error:
+            return narration_rejection_response(error)
+        return JSONResponse(content={"run_id": current_run().run_id, **outcome})
+
+    @app.get("/api/book-workspaces/{workspace_id}/approved-narration-script")
+    @traced
+    async def get_approved_narration_script(workspace_id: str) -> JSONResponse:
+        """Return the exact script currently frozen for later Speech Synthesis.
+
+        Inputs:
+            workspace_id: Exact immutable Book Workspace identity.
+        Functionality:
+            Reads the fixed approval pointer and its complete source-linked script evidence.
+        Outputs:
+            HTTP 200 approved script or a stable not-found rejection.
+        Failures:
+            Converts NarrationRejected and propagates unexpected persistence corruption.
+        """
+        try:
+            approved_script = read_approved_narration_script(data_root, workspace_id)
+        except GenerationRejected as error:
+            return narration_rejection_response(error)
+        return JSONResponse(
+            content={"run_id": current_run().run_id, "approved_script": approved_script}
         )
 
     @app.post("/api/book-workspaces/{workspace_id}/provider-episodes")
